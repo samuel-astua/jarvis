@@ -1,0 +1,215 @@
+// Package state keeps what the gateway must remember, as files that only their owner can read.
+package state
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// Tool is a tool as its server describes it.
+type Tool struct {
+	Server      string    `json:"server"`
+	Definition  *mcp.Tool `json:"definition"`
+	Fingerprint string    `json:"fingerprint"`
+}
+
+// NewTool records a tool. The fingerprint covers everything that an agent or the owner sees.
+func NewTool(server string, definition *mcp.Tool) (Tool, error) {
+	seen := *definition
+	seen.Meta, seen.Icons = nil, nil
+	content, err := json.Marshal(seen)
+	if err != nil {
+		return Tool{}, err
+	}
+	sum := sha256.Sum256(content)
+	return Tool{Server: server, Definition: &seen, Fingerprint: hex.EncodeToString(sum[:])}, nil
+}
+
+// Tools are stored under the name that agents use, such as notes_read_note.
+type Tools map[string]Tool
+
+// Folder is where the files are.
+type Folder struct{ path string }
+
+const (
+	foundFile    = "found.json"    // The tools that the servers offer. Written by the gateway.
+	acceptedFile = "accepted.json" // The tools that the owner accepted. Written by commands.
+	keysFile     = "keys.json"     // The hash of each agent's key. Written by commands.
+	logFile      = "calls.jsonl"
+)
+
+// Open prepares the folder.
+func Open(path string) (*Folder, error) {
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return nil, fmt.Errorf("cannot use the state folder: %w", err)
+	}
+	return &Folder{path}, nil
+}
+
+// LockGateway makes sure that only one gateway uses the folder. The system releases the lock when
+// the program ends, even after a crash.
+func (f *Folder) LockGateway() (release func(), err error) {
+	release, err = f.lock("gateway.lock", syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return nil, fmt.Errorf("another gateway already uses %s", f.path)
+	}
+	return release, err
+}
+
+// Found returns the tools that the servers offered the last time they were asked.
+func (f *Folder) Found() (Tools, error) { return read[Tools](f, foundFile) }
+
+// Accepted returns the tools as they were when the owner accepted them.
+func (f *Folder) Accepted() (Tools, error) { return read[Tools](f, acceptedFile) }
+
+// SaveFound replaces the tools of one server.
+func (f *Folder) SaveFound(server string, tools Tools) error {
+	return change(f, foundFile, func(found Tools) error {
+		for name, tool := range found {
+			if tool.Server == server {
+				delete(found, name)
+			}
+		}
+		for name, tool := range tools {
+			found[name] = tool
+		}
+		return nil
+	})
+}
+
+// Accept lets a tool be used, exactly as given. If its server changes it, it is blocked again.
+func (f *Folder) Accept(name string, tool Tool) error {
+	return change(f, acceptedFile, func(accepted Tools) error {
+		accepted[name] = tool
+		return nil
+	})
+}
+
+// NewKey gives an agent a new key. An older key of the agent stops working.
+func (f *Folder) NewKey(agent string) (string, error) {
+	key := rand.Text() + rand.Text()
+	return key, change(f, keysFile, func(keys map[string]string) error {
+		keys[agent] = hashKey(key)
+		return nil
+	})
+}
+
+// Agent returns the name of the agent that owns a key.
+func (f *Folder) Agent(key string) (string, bool) {
+	keys, err := read[map[string]string](f, keysFile)
+	if err != nil {
+		return "", false
+	}
+	hash := []byte(hashKey(key))
+	for agent, known := range keys {
+		if subtle.ConstantTimeCompare(hash, []byte(known)) == 1 {
+			return agent, true
+		}
+	}
+	return "", false
+}
+
+// The keys are long and random, so a fast hash is safe here.
+func hashKey(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
+// Entry is one line of the log.
+type Entry struct {
+	Time         time.Time       `json:"time"`
+	Call         string          `json:"call"` // The same for the decision and the result.
+	Agent        string          `json:"agent"`
+	Tool         string          `json:"tool"`
+	Event        string          `json:"event"` // decision or result
+	Arguments    json.RawMessage `json:"arguments,omitempty"`
+	Allowed      *bool           `json:"allowed,omitempty"`
+	Failed       *bool           `json:"failed,omitempty"`
+	Detail       string          `json:"detail,omitempty"`
+	Milliseconds int64           `json:"milliseconds,omitempty"`
+}
+
+// Log adds a line to the log. It returns once the line is safely stored.
+func (f *Folder) Log(entry Entry) error {
+	line, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	file, err := os.OpenFile(f.file(logFile), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(append(line, '\n'))
+	return errors.Join(err, file.Sync(), file.Close())
+}
+
+func (f *Folder) file(name string) string { return filepath.Join(f.path, name) }
+
+func (f *Folder) lock(name string, how int) (release func(), err error) {
+	file, err := os.OpenFile(f.file(name), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), how); err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	return func() { _ = file.Close() }, nil
+}
+
+func read[M ~map[K]V, K comparable, V any](f *Folder, name string) (M, error) {
+	values := M{}
+	content, err := os.ReadFile(f.file(name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return values, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(content, &values); err != nil {
+		return nil, fmt.Errorf("%s is damaged: %w", f.file(name), err)
+	}
+	return values, nil
+}
+
+// change edits a file. It is replaced in one step, so a crash cannot leave half of it, and a lock
+// keeps two programs from losing each other's changes.
+func change[M ~map[K]V, K comparable, V any](f *Folder, name string, edit func(M) error) error {
+	release, err := f.lock(name+".lock", syscall.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer release()
+	values, err := read[M](f, name)
+	if err != nil {
+		return err
+	}
+	if err := edit(values); err != nil {
+		return err
+	}
+	content, err := json.MarshalIndent(values, "", "  ")
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(f.path, name+".*.tmp") // Only the owner can read it.
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(file.Name()) }()
+	_, err = file.Write(content)
+	if err := errors.Join(err, file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), f.file(name))
+}

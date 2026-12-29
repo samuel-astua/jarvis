@@ -9,7 +9,7 @@ Jarvis should do most things alone. A model can make mistakes, and text in an em
 
 ## Decision
 
-We will check every tool call in a permission gate that runs as a separate process from the agent. A tool with no rule is blocked.
+We will check every tool call in a permission gate that runs as a separate process from the agent. A tool with no rule is blocked. [ADR 10](0010-tool-gateway.md) describes this gate.
 
 | Level | Applies to |
 |---|---|
