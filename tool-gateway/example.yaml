@@ -1,0 +1,15 @@
+# Copy this file to tool-gateway.yaml and change it. Rules work at once; a new server needs a restart.
+listen: 127.0.0.1:8700
+state: state # Folder for keys, accepted tools and the log. Never share it.
+
+servers:
+  # A command that the gateway starts, or `url` for a server that already runs.
+  time:
+    command: [bin/time-server]
+    timeout_seconds: 10
+
+agents:
+  # The name of a tool is the name of its server, an underscore and its own name.
+  # Each one is allow, ask or block. Without a rule, it is blocked.
+  jarvis:
+    time_get_time: allow
