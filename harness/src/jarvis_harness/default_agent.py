@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from jarvis_harness.agent import NO_LIMITS, Agent, RunLimits
-from jarvis_harness.events import EventLog
+from jarvis_harness.events import EventStore
 from jarvis_harness.model import Model
 from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS, get_time_tool, read_note_tool
 
@@ -21,7 +21,7 @@ SYSTEM_PROMPT = (
 
 def create_agent(
     model: Model,
-    log: EventLog,
+    store: EventStore,
     *,
     notes: Path,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -30,7 +30,7 @@ def create_agent(
 ) -> Agent:
     return Agent(
         model,
-        log,
+        store,
         system_prompt=SYSTEM_PROMPT,
         tools=[get_time_tool(now), read_note_tool(notes)],
         tool_timeout_seconds=tool_timeout_seconds,

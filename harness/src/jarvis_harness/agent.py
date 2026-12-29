@@ -1,17 +1,21 @@
 """The agent: a loop that calls the model and runs tools until it has an answer."""
 
-import time
-from collections.abc import Sequence
+import signal
+import threading
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from enum import StrEnum
+from types import FrameType
 from uuid import uuid7
 
 from pydantic import Field, JsonValue
 
 from jarvis_harness.context import Context
-from jarvis_harness.events import Event, EventLog, EventType
-from jarvis_harness.messages import Message, Record, ToolCall, ToolMessage, Usage, UserMessage
-from jarvis_harness.model import Model, ModelError, ModelResponse
+from jarvis_harness.events import EVENT_VERSION, Event, EventStore, EventType, StoreError
+from jarvis_harness.history import History, RunState, restore
+from jarvis_harness.messages import Message, Record, ToolCall, ToolMessage, Usage
+from jarvis_harness.model import Model, ModelError
 from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS, Tool, Toolbox
 
 
@@ -58,6 +62,30 @@ class AgentResponse(Record):
         )
 
 
+class AfterCrash(StrEnum):
+    """What to do with a tool that was running when the program stopped."""
+
+    RUN_AGAIN = "run_again"
+    SKIP = "skip"
+
+
+class UnknownOutcomeError(Exception):
+    """A tool that is not safe to repeat was running when the program stopped."""
+
+    def __init__(self, call: ToolCall, request_id: str) -> None:
+        super().__init__(
+            f"The program stopped while {call.name}({call.arguments}) was running, "
+            f"with request ID {request_id}. "
+            "It may have done its work, and it is not marked as safe to repeat."
+        )
+        self.call = call
+        self.request_id = request_id
+
+
+def _refuse_to_guess(call: ToolCall, request_id: str) -> AfterCrash:
+    raise UnknownOutcomeError(call, request_id)
+
+
 class Agent:
     """Answers requests with a model and a set of tools.
 
@@ -67,7 +95,7 @@ class Agent:
     def __init__(
         self,
         model: Model,
-        log: EventLog,
+        store: EventStore,
         *,
         system_prompt: str,
         tools: Sequence[Tool] = (),
@@ -75,7 +103,7 @@ class Agent:
         limits: RunLimits = NO_LIMITS,
     ) -> None:
         self._model = model
-        self._log = log
+        self._store = store
         self._system_prompt = system_prompt
         self._toolbox = Toolbox(tools, tool_timeout_seconds)
         self._limits = limits
@@ -89,56 +117,111 @@ class Agent:
         Ctrl-C stops the run cleanly.
         """
         context = context or self.new_context()
-        return _Run(self._model, self._toolbox, self._log, self._limits, context).execute(text)
+        with self._store.lock(context.id):
+            return self._start(History(context)).start(text)
+
+    def load(self, context_id: str) -> Context:
+        """Rebuild a saved chat, to continue it with `run`. Its last run must be finished."""
+        history = restore(self._store.read(context_id))
+        if history.run:
+            raise StoreError(f"The chat {context_id} has an unfinished run. Resume it first.")
+        return history.context
+
+    def resume(
+        self,
+        context_id: str,
+        after_crash: Callable[[ToolCall, str], AfterCrash] = _refuse_to_guess,
+    ) -> AgentResponse | None:
+        """Finish the run of a chat that was stopped, for example by a crash.
+
+        Finished tools never run again. A tool that was running when the program stopped runs again
+        if it is safe to repeat. If not, `after_crash` decides from the call and its request ID; by
+        default it raises UnknownOutcomeError and changes nothing. Returns None if there is nothing
+        to finish.
+        """
+        with self._store.lock(context_id):
+            history = restore(self._store.read(context_id))
+            if not history.run:
+                return None
+            skipped = [
+                call
+                for call in history.interrupted_calls
+                if not self._toolbox.is_safe_to_repeat(call)
+                and after_crash(call, history.request_id(call)) is AfterCrash.SKIP
+            ]
+            return self._start(history).resume(skipped)
+
+    def _start(self, history: History) -> _Run:
+        return _Run(self._model, self._toolbox, self._store, self._limits, history)
 
 
 class _Run:
-    """The state of a single run."""
+    """Works on a single run. All of its state is in the history, which changes only by events."""
 
     def __init__(
-        self, model: Model, toolbox: Toolbox, log: EventLog, limits: RunLimits, context: Context
+        self,
+        model: Model,
+        toolbox: Toolbox,
+        store: EventStore,
+        limits: RunLimits,
+        history: History,
     ) -> None:
         self._model = model
         self._toolbox = toolbox
-        self._log = log
+        self._store = store
         self._limits = limits
-        self._context = context
-        self._started = time.monotonic()
-        self._first_message = len(context.messages)
-        self._id = str(uuid7())
-        self._seq = 0
-        self._model_calls = 0
-        self._usage = Usage()
+        self._history = history
+        self._context = history.context
+        self._id = history.run.run_id if history.run else str(uuid7())
 
-    def execute(self, text: str) -> AgentResponse:
-        self._record(
-            EventType.RUN_STARTED,
-            {
-                "input": text,
-                "model": self._model.info.model_dump(mode="json"),
-                "limits": self._limits.model_dump(mode="json"),
-            },
-        )
-        self._context.add(UserMessage(content=text))
+    @property
+    def _state(self) -> RunState:
+        if self._history.run is None:
+            raise RuntimeError("The run has not started or has already finished.")
+        return self._history.run
+
+    def start(self, text: str) -> AgentResponse:
+        data = {"input": text, "system_prompt": self._context.system_prompt, **self._settings()}
+        return self._work([(EventType.RUN_STARTED, data)])
+
+    def resume(self, skipped: Sequence[ToolCall]) -> AgentResponse:
+        opening = [(EventType.RUN_RESUMED, self._settings())]
+        for call in skipped:
+            result = ToolMessage(
+                tool_call_id=call.id,
+                name=call.name,
+                content="Unknown outcome: the program stopped while this tool was running. "
+                "It may have done its work. It was not run again.",
+                is_error=True,
+            )
+            opening.append((EventType.TOOL_FINISHED, result.model_dump(mode="json")))
+        return self._work(opening)
+
+    def _work(self, opening: Sequence[tuple[EventType, dict[str, JsonValue]]]) -> AgentResponse:
+        """Record the opening events, then continue until the run is finished."""
         try:
+            for type_, data in opening:
+                self._record(type_, data)
             while True:
-                response = self._call_model()
-                if not response.message.tool_calls:
-                    cut_off = response.finish_reason == "length"
+                if calls := self._history.waiting_calls:
+                    self._run_tools(calls)
+                last = self._context.messages[-1]
+                if last.role == "assistant":
+                    cut_off = self._state.finish_reason == "length"
                     reason = StopReason.CUT_OFF if cut_off else StopReason.ANSWERED
-                    return self._finish(response.message.content, reason)
-                self._run_tools(response.message.tool_calls)
+                    return self._finish(last.content, reason)
                 if limit := self._reached_limit():
                     reason, text = limit
                     return self._finish(text, reason)
-        except ModelError as error:
-            self._record(EventType.MODEL_FAILED, {"error": str(error)})
-            return self._finish(str(error), StopReason.MODEL_FAILED)
+                try:
+                    self._call_model()
+                except ModelError as error:
+                    self._record(EventType.MODEL_FAILED, {"error": str(error)})
+                    return self._finish(str(error), StopReason.MODEL_FAILED)
         except KeyboardInterrupt:
-            self._close_open_calls()
             return self._finish("", StopReason.CANCELLED)
 
-    def _call_model(self) -> ModelResponse:
+    def _call_model(self) -> None:
         messages, tools = self._context.messages, self._toolbox.tools
         self._record(
             EventType.MODEL_REQUESTED,
@@ -147,70 +230,93 @@ class _Run:
                 "tools": [tool.describe() for tool in tools],
             },
         )
-        self._model_calls += 1
         response = self._model.complete(messages, tools)
         self._record(EventType.MODEL_RESPONDED, response.model_dump(mode="json"))
-        self._usage += response.usage
-        self._context.add(response.message)
-        return response
 
     def _run_tools(self, calls: Sequence[ToolCall]) -> None:
-        """Run the calls at the same time and add the results in the order of the calls."""
+        """Run the calls at the same time. Each start is saved first, and each result at once."""
         for call in calls:
-            self._record(EventType.TOOL_STARTED, call.model_dump(mode="json"))
-        results: dict[str, ToolMessage] = {}
-        for result in self._toolbox.run(calls):
+            request_id = self._history.request_id(call)
+            self._record(
+                EventType.TOOL_STARTED, call.model_dump(mode="json") | {"request_id": request_id}
+            )
+        for result in self._toolbox.run(calls, self._history.request_id):
             self._record(EventType.TOOL_FINISHED, result.model_dump(mode="json"))
-            results[result.tool_call_id] = result
-        for call in calls:
-            self._context.add(results[call.id])
 
     def _reached_limit(self) -> tuple[StopReason, str] | None:
-        seconds, tokens = self._limits.seconds, self._limits.tokens
-        if seconds is not None and time.monotonic() - self._started >= seconds:
+        """Check the limits, except before the first model call."""
+        state, seconds, tokens = self._state, self._limits.seconds, self._limits.tokens
+        if not state.model_calls:
+            return None
+        if seconds is not None and state.seconds >= seconds:
             return StopReason.TIME_LIMIT, f"I stopped: this run reached its limit of {seconds:g} s."
-        used = self._usage.input_tokens + self._usage.output_tokens
+        used = state.usage.input_tokens + state.usage.output_tokens
         if tokens is not None and used >= tokens:
             return StopReason.TOKEN_LIMIT, (
                 f"I stopped: this run used {used} tokens and its limit is {tokens}."
             )
         return None
 
-    def _close_open_calls(self) -> None:
-        """Give every open call a result, so that the context can still be used."""
-        for call in self._context.open_calls:
-            result = ToolMessage(
-                tool_call_id=call.id,
-                name=call.name,
-                content="Cancelled by the user. The tool may have run.",
-                is_error=True,
-            )
-            self._record(EventType.TOOL_CANCELLED, result.model_dump(mode="json"))
-            self._context.add(result)
-
     def _finish(self, text: str, reason: StopReason) -> AgentResponse:
-        response = AgentResponse(
+        state = self._state
+        data: dict[str, JsonValue] = {
+            "text": text,
+            "stop_reason": reason.value,
+            "model_calls": state.model_calls,
+            "usage": state.usage.model_dump(mode="json"),
+        }
+        with suppress(KeyboardInterrupt):  # Too late to cancel: the run is over.
+            self._record(EventType.RUN_FINISHED, data)
+        return AgentResponse(
             run_id=self._id,
             text=text,
             stop_reason=reason,
-            messages=self._context.messages[self._first_message :],
-            model_calls=self._model_calls,
-            usage=self._usage,
+            messages=self._context.messages[state.first_message :],
+            model_calls=state.model_calls,
+            usage=state.usage,
         )
-        # The messages are already in the earlier events.
-        output = response.model_dump(mode="json", exclude={"run_id", "messages"})
-        self._record(EventType.RUN_FINISHED, output)
-        return response
+
+    def _settings(self) -> dict[str, JsonValue]:
+        return {
+            "model": self._model.info.model_dump(mode="json"),
+            "limits": self._limits.model_dump(mode="json"),
+        }
 
     def _record(self, type_: EventType, data: dict[str, JsonValue]) -> None:
-        self._seq += 1
-        self._log.write(
-            Event(
-                time=datetime.now(UTC),
-                context_id=self._context.id,
-                run_id=self._id,
-                seq=self._seq,
-                type=type_,
-                data=data,
-            )
+        """Save an event, then apply it. Nothing changes without being saved first.
+
+        Ctrl-C has to wait until both are done. Otherwise the saved chat could be ahead of this one.
+        """
+        event = Event(
+            version=EVENT_VERSION,
+            time=datetime.now(UTC),
+            context_id=self._context.id,
+            run_id=self._id,
+            seq=self._history.run.seq + 1 if self._history.run else 1,
+            type=type_,
+            data=data,
         )
+        with _ctrl_c_waits():
+            self._store.write(event)
+            self._history.apply(event)
+
+
+@contextmanager
+def _ctrl_c_waits() -> Generator[None]:
+    """Hold back Ctrl-C until the end of the block."""
+    if threading.current_thread() is not threading.main_thread():
+        yield  # Only the main thread receives Ctrl-C.
+        return
+    pressed = False
+
+    def remember(_signal: int, _frame: FrameType | None) -> None:
+        nonlocal pressed
+        pressed = True
+
+    previous = signal.signal(signal.SIGINT, remember)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if pressed:
+        signal.raise_signal(signal.SIGINT)

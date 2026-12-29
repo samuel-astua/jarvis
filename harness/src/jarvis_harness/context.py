@@ -19,10 +19,14 @@ class Context:
     a history in which a tool call has no result.
     """
 
-    def __init__(self, system_prompt: str) -> None:
-        self.id = str(uuid7())
+    def __init__(self, system_prompt: str, id_: str | None = None) -> None:
+        self.id = id_ or str(uuid7())
         self._messages: list[Message] = [SystemMessage(content=system_prompt)]
         self._open_calls: dict[str, ToolCall] = {}
+
+    @property
+    def system_prompt(self) -> str:
+        return self._messages[0].content
 
     @property
     def messages(self) -> tuple[Message, ...]:
