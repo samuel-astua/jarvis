@@ -7,16 +7,10 @@ from importlib.metadata import version
 from pathlib import Path
 
 from jarvis_harness.agent import Agent, AgentResponse, StopReason
+from jarvis_harness.default_agent import create_agent
 from jarvis_harness.events import JsonLinesLog
 from jarvis_harness.messages import format_messages
 from jarvis_harness.model import ChatCompletionsModel, Model, ModelInfo
-from jarvis_harness.tools import get_time_tool, read_note_tool
-
-SYSTEM_PROMPT = (
-    "You are a helpful agent. Use a tool only when it is needed. "
-    "If required information is missing, ask for it. If you cannot do something, say so. "
-    "Never invent information. Keep answers short and use the language of the user."
-)
 
 
 def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
@@ -34,11 +28,10 @@ def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
     )
     options = parser.parse_args(argv)
 
-    agent = Agent(
+    agent = create_agent(
         model or ChatCompletionsModel(ModelInfo(name=options.model, base_url=options.url)),
         JsonLinesLog(options.logs),
-        system_prompt=SYSTEM_PROMPT,
-        tools=[get_time_tool(), read_note_tool(options.notes)],
+        notes=options.notes,
     )
     if options.question is None:
         return _chat(agent, show_steps=options.steps)
