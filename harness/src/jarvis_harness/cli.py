@@ -1,16 +1,18 @@
 """Command line for the agent."""
 
 import argparse
+import math
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from importlib.metadata import version
 from pathlib import Path
 
-from jarvis_harness.agent import Agent, AgentResponse, StopReason
+from jarvis_harness.agent import Agent, AgentResponse, RunLimits, StopReason
 from jarvis_harness.default_agent import create_agent
 from jarvis_harness.events import JsonLinesLog
 from jarvis_harness.messages import format_messages
 from jarvis_harness.model import ChatCompletionsModel, Model, ModelInfo
+from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS
 
 
 def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
@@ -22,6 +24,19 @@ def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
     )
     parser.add_argument("--notes", type=Path, default=Path("notes"), help="folder with notes")
     parser.add_argument("--logs", type=Path, default=Path("logs"), help="folder for the logs")
+    parser.add_argument(
+        "--tool-timeout",
+        type=_positive(float),
+        default=DEFAULT_TIMEOUT_SECONDS,
+        metavar="SECONDS",
+        help="time limit for each tool, default: %(default)g",
+    )
+    parser.add_argument(
+        "--max-seconds", type=_positive(float), metavar="N", help="time limit for a run"
+    )
+    parser.add_argument(
+        "--max-tokens", type=_positive(int), metavar="N", help="token limit for a run"
+    )
     parser.add_argument("--steps", action="store_true", help="show every message of each run")
     parser.add_argument(
         "--version", action="version", version=f"agent {version('jarvis-agentic-harness')}"
@@ -32,12 +47,24 @@ def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
         model or ChatCompletionsModel(ModelInfo(name=options.model, base_url=options.url)),
         JsonLinesLog(options.logs),
         notes=options.notes,
+        tool_timeout_seconds=options.tool_timeout,
+        limits=RunLimits(seconds=options.max_seconds, tokens=options.max_tokens),
     )
     if options.question is None:
         return _chat(agent, show_steps=options.steps)
     response = agent.run(options.question)
     _show(response, show_steps=options.steps)
     return 0 if response.stop_reason is StopReason.ANSWERED else 1
+
+
+def _positive[T: (int, float)](kind: type[T]) -> Callable[[str], T]:
+    def parse(text: str) -> T:
+        value = kind(text)
+        if not 0 < value < math.inf:
+            raise argparse.ArgumentTypeError("must be more than 0")
+        return value
+
+    return parse
 
 
 def _chat(agent: Agent, *, show_steps: bool) -> int:

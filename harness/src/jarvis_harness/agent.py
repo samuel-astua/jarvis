@@ -1,25 +1,41 @@
 """The agent: a loop that calls the model and runs tools until it has an answer."""
 
+import time
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import uuid7
 
-from pydantic import JsonValue
+from pydantic import Field, JsonValue
 
 from jarvis_harness.context import Context
 from jarvis_harness.events import Event, EventLog, EventType
 from jarvis_harness.messages import Message, Record, ToolCall, ToolMessage, Usage, UserMessage
 from jarvis_harness.model import Model, ModelError, ModelResponse
-from jarvis_harness.tools import Tool, Toolbox
+from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS, Tool, Toolbox
 
 
 class StopReason(StrEnum):
     ANSWERED = "answered"
     CUT_OFF = "cut_off"
     CANCELLED = "cancelled"
+    TIME_LIMIT = "time_limit"
+    TOKEN_LIMIT = "token_limit"  # noqa: S105
     MODEL_FAILED = "model_failed"
+
+
+class RunLimits(Record):
+    """Optional limits for a whole run. Without them, a run continues until it has an answer.
+
+    They are checked after each round of tools, so a run can go a little over. Tokens count
+    everything sent to and received from the model.
+    """
+
+    seconds: float | None = Field(default=None, gt=0)
+    tokens: int | None = Field(default=None, gt=0)
+
+
+NO_LIMITS = RunLimits()
 
 
 class AgentResponse(Record):
@@ -55,29 +71,39 @@ class Agent:
         *,
         system_prompt: str,
         tools: Sequence[Tool] = (),
+        tool_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        limits: RunLimits = NO_LIMITS,
     ) -> None:
         self._model = model
         self._log = log
         self._system_prompt = system_prompt
-        self._toolbox = Toolbox(tools)
+        self._toolbox = Toolbox(tools, tool_timeout_seconds)
+        self._limits = limits
 
     def new_context(self) -> Context:
         return Context(self._system_prompt)
 
     def run(self, text: str, context: Context | None = None) -> AgentResponse:
-        """Work on a request until the model answers. Ctrl-C stops the run cleanly."""
+        """Work on a request until the model answers or a limit is reached.
+
+        Ctrl-C stops the run cleanly.
+        """
         context = context or self.new_context()
-        return _Run(self._model, self._toolbox, self._log, context).execute(text)
+        return _Run(self._model, self._toolbox, self._log, self._limits, context).execute(text)
 
 
 class _Run:
     """The state of a single run."""
 
-    def __init__(self, model: Model, toolbox: Toolbox, log: EventLog, context: Context) -> None:
+    def __init__(
+        self, model: Model, toolbox: Toolbox, log: EventLog, limits: RunLimits, context: Context
+    ) -> None:
         self._model = model
         self._toolbox = toolbox
         self._log = log
+        self._limits = limits
         self._context = context
+        self._started = time.monotonic()
         self._first_message = len(context.messages)
         self._id = str(uuid7())
         self._seq = 0
@@ -87,7 +113,11 @@ class _Run:
     def execute(self, text: str) -> AgentResponse:
         self._record(
             EventType.RUN_STARTED,
-            {"input": text, "model": self._model.info.model_dump(mode="json")},
+            {
+                "input": text,
+                "model": self._model.info.model_dump(mode="json"),
+                "limits": self._limits.model_dump(mode="json"),
+            },
         )
         self._context.add(UserMessage(content=text))
         try:
@@ -98,6 +128,9 @@ class _Run:
                     reason = StopReason.CUT_OFF if cut_off else StopReason.ANSWERED
                     return self._finish(response.message.content, reason)
                 self._run_tools(response.message.tool_calls)
+                if limit := self._reached_limit():
+                    reason, text = limit
+                    return self._finish(text, reason)
         except ModelError as error:
             self._record(EventType.MODEL_FAILED, {"error": str(error)})
             return self._finish(str(error), StopReason.MODEL_FAILED)
@@ -125,16 +158,23 @@ class _Run:
         """Run the calls at the same time and add the results in the order of the calls."""
         for call in calls:
             self._record(EventType.TOOL_STARTED, call.model_dump(mode="json"))
-        pool = ThreadPoolExecutor(max_workers=len(calls))
-        try:
-            futures = [pool.submit(self._toolbox.run, call) for call in calls]
-            for future in as_completed(futures):
-                self._record(EventType.TOOL_FINISHED, future.result().model_dump(mode="json"))
-        finally:
-            # After Ctrl-C, do not wait for tools that are still running.
-            pool.shutdown(wait=False, cancel_futures=True)
-        for future in futures:
-            self._context.add(future.result())
+        results: dict[str, ToolMessage] = {}
+        for result in self._toolbox.run(calls):
+            self._record(EventType.TOOL_FINISHED, result.model_dump(mode="json"))
+            results[result.tool_call_id] = result
+        for call in calls:
+            self._context.add(results[call.id])
+
+    def _reached_limit(self) -> tuple[StopReason, str] | None:
+        seconds, tokens = self._limits.seconds, self._limits.tokens
+        if seconds is not None and time.monotonic() - self._started >= seconds:
+            return StopReason.TIME_LIMIT, f"I stopped: this run reached its limit of {seconds:g} s."
+        used = self._usage.input_tokens + self._usage.output_tokens
+        if tokens is not None and used >= tokens:
+            return StopReason.TOKEN_LIMIT, (
+                f"I stopped: this run used {used} tokens and its limit is {tokens}."
+            )
+        return None
 
     def _close_open_calls(self) -> None:
         """Give every open call a result, so that the context can still be used."""

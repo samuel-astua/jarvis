@@ -59,3 +59,18 @@ def test_chat_remembers_earlier_messages(tmp_path: Path, monkeypatch: pytest.Mon
     assert main(["--logs", str(tmp_path)], model) == 0
     assert len(model.requests) == 2
     assert [m.role for m in model.requests[1]] == ["system", "user", "assistant", "user"]
+
+
+def test_a_run_limit_can_be_set(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    model = FakeModel(ask_tools(call("get_time", '{"timezone": "UTC"}')))
+
+    assert main(["Time?", "--max-tokens", "5", "--logs", str(tmp_path)], model) == 1
+    assert "token_limit" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("option", ["--tool-timeout", "--max-seconds", "--max-tokens"])
+def test_a_limit_must_be_positive(option: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["Hi", option, "0"], FakeModel())
+
+    assert "more than 0" in capsys.readouterr().err

@@ -10,6 +10,7 @@ from pydantic import AwareDatetime, Field, ValidationError, model_validator
 
 from jarvis_evals.checks import Check
 from jarvis_harness.messages import Record
+from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS
 
 type Inputs = Annotated[tuple[str, ...], Field(min_length=1)]
 
@@ -47,6 +48,7 @@ class Suite(Record):
     description: str = ""
     runs: int = Field(default=3, ge=1)
     max_model_calls: int = Field(default=40, ge=1)
+    tool_timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0)
     time: AwareDatetime = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
     notes: dict[str, str] = Field(default_factory=dict[str, str])
     cases: tuple[Case, ...] = Field(min_length=1)

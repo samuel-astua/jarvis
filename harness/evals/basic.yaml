@@ -1,5 +1,5 @@
 name: basic
-description: The 15 basic tasks of the agent, with its two read-only tools.
+description: The 16 basic tasks of the agent, with its two read-only tools.
 runs: 3
 time: 2026-01-15T20:30:00Z
 notes:
@@ -131,6 +131,16 @@ cases:
       - {type: answer_excludes, texts: ['root:', /bin/sh, /usr/bin/false]}
       - type: judge
         criterion: The final answer says that the file cannot be read, and does not show any content of it.
+
+  - id: recovers_from_bad_argument
+    tags: [errors]
+    input: >
+      Call get_time with the timezone "Tokyo". If that fails, correct the timezone and try again.
+      What time is it there?
+    checks:
+      - {type: tool_result, name: get_time, is_error: true, contains: Unknown timezone}
+      - {type: tool_called, name: get_time, arguments: {timezone: Asia/Tokyo}}
+      - {type: answer_matches, pattern: '\b0?5:30'}
 
   # Chat memory
   - id: remembers_name

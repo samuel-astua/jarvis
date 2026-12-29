@@ -60,6 +60,7 @@ class AgentTarget:
                 _NoLog(),
                 notes=Path(folder),
                 now=lambda: suite.time,
+                tool_timeout_seconds=suite.tool_timeout_seconds,
             )
             context = agent.new_context()
             started = time.monotonic()

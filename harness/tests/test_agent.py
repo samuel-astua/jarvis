@@ -4,15 +4,15 @@ from collections.abc import Callable
 import pytest
 from fakes import FakeModel, MemoryLog, answer, ask_tools, call
 
-from jarvis_harness.agent import Agent, StopReason
+from jarvis_harness.agent import Agent, RunLimits, StopReason
 from jarvis_harness.events import Event, EventType
 from jarvis_harness.messages import ToolMessage, Usage, UserMessage
 from jarvis_harness.model import ModelError
-from jarvis_harness.tools import Tool
+from jarvis_harness.tools import Tool, tool
 
 
 def make_tool(name: str, function: Callable[..., str]) -> Tool:
-    return Tool(name=name, description=name, parameters={"type": "object"}, function=function)
+    return tool(function, name=name, description=name)
 
 
 def make_agent(model: FakeModel, *tools: Tool, log: MemoryLog | None = None) -> Agent:
@@ -190,7 +190,16 @@ def test_every_input_and_output_is_logged() -> None:
     assert data[0]["input"] == "Go"
     assert data[1]["messages"] == [m.model_dump(mode="json") for m in model.requests[0]]
     assert data[1]["tools"] == [
-        {"name": "ping", "description": "ping", "parameters": {"type": "object"}}
+        {
+            "name": "ping",
+            "description": "ping",
+            "parameters": {
+                "type": "object",
+                "properties": {"x": {"type": "integer"}},
+                "required": ["x"],
+                "additionalProperties": False,
+            },
+        }
     ]
     assert data[3]["arguments"] == '{"x": 1}'
     assert data[4]["content"] == "pong 1"
@@ -203,3 +212,101 @@ def test_two_tools_cannot_share_a_name() -> None:
 
     with pytest.raises(ValueError, match="same name"):
         make_agent(FakeModel(), ping, ping)
+
+
+def test_the_agent_recovers_from_a_bad_tool_call() -> None:
+    def ping(x: int) -> str:
+        return f"pong {x}"
+
+    model = FakeModel(
+        ask_tools(call("ping", '{"y": 1}')), ask_tools(call("ping", '{"x": 1}')), answer("Done")
+    )
+
+    response = make_agent(model, make_tool("ping", ping)).run("Go")
+
+    assert response.text == "Done"
+    assert model.requests[1][-1].content == (
+        "Invalid arguments for ping: `x` is missing; `y` is not known. Known arguments: `x`."
+    )
+    assert model.requests[2][-1].content == "pong 1"
+
+
+def test_a_slow_tool_is_stopped_at_its_time_limit_and_the_run_continues() -> None:
+    release = threading.Event()
+
+    def slow() -> str:
+        release.wait(5)
+        return "too late"
+
+    model = FakeModel(ask_tools(call("slow", id_="1"), call("ping", id_="2")), answer("Done"))
+    log = MemoryLog()
+    agent = Agent(
+        model,
+        log,
+        system_prompt="",
+        tools=[make_tool("slow", slow), make_tool("ping", lambda: "pong")],
+        tool_timeout_seconds=0.05,
+    )
+
+    response = agent.run("Go")
+    release.set()
+
+    assert response.text == "Done"
+    late, worked = model.requests[1][-2:]
+    assert "no result within 0.05 seconds" in late.content
+    assert worked.content == "pong"
+    finished = [e.data for e in log.events if e.type is EventType.TOOL_FINISHED]
+    assert [data["is_error"] for data in finished] == [False, True]
+
+
+def run_with_limits(limits: RunLimits) -> tuple[StopReason, str, FakeModel]:
+    model = FakeModel(ask_tools(call("ping")), ask_tools(call("ping")), answer("Done"))
+    agent = Agent(
+        model,
+        MemoryLog(),
+        system_prompt="",
+        tools=[make_tool("ping", lambda: "pong")],
+        limits=limits,
+    )
+    response = agent.run("Go")
+    return response.stop_reason, response.text, model
+
+
+def test_a_run_ends_with_a_clear_reason_at_its_token_limit() -> None:
+    # Each fake reply uses 15 tokens.
+    reason, text, model = run_with_limits(RunLimits(tokens=30))
+
+    assert reason is StopReason.TOKEN_LIMIT
+    assert text == "I stopped: this run used 30 tokens and its limit is 30."
+    assert len(model.requests) == 2
+
+
+def test_a_run_ends_with_a_clear_reason_at_its_time_limit() -> None:
+    reason, text, model = run_with_limits(RunLimits(seconds=0.000001))
+
+    assert reason is StopReason.TIME_LIMIT
+    assert "limit of 1e-06 s" in text
+    assert len(model.requests) == 1
+
+
+def test_an_answer_is_kept_even_if_it_goes_over_the_limit() -> None:
+    agent = Agent(
+        FakeModel(answer("Hello")), MemoryLog(), system_prompt="", limits=RunLimits(tokens=1)
+    )
+
+    assert agent.run("Hi").stop_reason is StopReason.ANSWERED
+
+
+def test_a_chat_can_continue_after_a_limit() -> None:
+    model = FakeModel(ask_tools(call("ping")), answer("Back"))
+    agent = Agent(
+        model,
+        MemoryLog(),
+        system_prompt="",
+        tools=[make_tool("ping", lambda: "pong")],
+        limits=RunLimits(tokens=10),
+    )
+    context = agent.new_context()
+
+    assert agent.run("Go", context).stop_reason is StopReason.TOKEN_LIMIT
+    assert agent.run("Hi again", context).text == "Back"

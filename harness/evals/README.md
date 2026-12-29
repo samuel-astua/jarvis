@@ -22,7 +22,7 @@ Results are saved in `eval-results/`, which Git ignores.
 
 | File | What it tests |
 |---|---|
-| `basic.yaml` | The agent: 15 basic tasks |
+| `basic.yaml` | The agent: 16 basic tasks |
 | `judge.yaml` | The judge: prepared answers with a known verdict |
 
 ## Write an eval
@@ -33,6 +33,7 @@ A suite is a YAML or JSON file. Its time and notes are made up, so correct answe
 name: example
 runs: 3                          # default 3
 max_model_calls: 40              # default 40; ends a run that never stops
+tool_timeout_seconds: 30         # default 30; time limit for each tool
 time: 2026-01-15T20:30:00Z       # what the agent's clock says
 notes:
   groceries.md: Milk and eggs
