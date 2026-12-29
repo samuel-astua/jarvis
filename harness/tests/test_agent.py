@@ -1,0 +1,205 @@
+import threading
+from collections.abc import Callable
+
+import pytest
+from fakes import FakeModel, MemoryLog, answer, ask_tools, call
+
+from jarvis_harness.agent import Agent, StopReason
+from jarvis_harness.events import Event, EventType
+from jarvis_harness.messages import ToolMessage, Usage, UserMessage
+from jarvis_harness.model import ModelError
+from jarvis_harness.tools import Tool
+
+
+def make_tool(name: str, function: Callable[..., str]) -> Tool:
+    return Tool(name=name, description=name, parameters={"type": "object"}, function=function)
+
+
+def make_agent(model: FakeModel, *tools: Tool, log: MemoryLog | None = None) -> Agent:
+    return Agent(model, log or MemoryLog(), system_prompt="Be brief.", tools=tools)
+
+
+def test_answer_without_tools_takes_one_model_call() -> None:
+    model = FakeModel(answer("Hello"))
+
+    response = make_agent(model).run("Hi")
+
+    assert response.text == "Hello"
+    assert response.stop_reason is StopReason.ANSWERED
+    assert response.model_calls == 1
+    assert [message.role for message in model.requests[0]] == ["system", "user"]
+
+
+def test_tool_result_is_sent_back_to_the_model() -> None:
+    model = FakeModel(ask_tools(call("ping", id_="x1")), answer("Done"))
+
+    response = make_agent(model, make_tool("ping", lambda: "pong")).run("Ping")
+
+    assert model.requests[1][-1] == ToolMessage(tool_call_id="x1", name="ping", content="pong")
+    assert [message.role for message in response.messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    assert [c.name for c in response.tool_calls] == ["ping"]
+    assert response.usage == Usage(input_tokens=20, output_tokens=10)
+
+
+def test_tools_run_at_the_same_time_and_results_keep_the_order_of_the_calls() -> None:
+    both_running = threading.Barrier(2, timeout=5)
+    second_done = threading.Event()
+
+    def first() -> str:
+        both_running.wait()
+        second_done.wait(5)
+        return "one"
+
+    def second() -> str:
+        both_running.wait()
+        second_done.set()
+        return "two"
+
+    model = FakeModel(ask_tools(call("first", id_="1"), call("second", id_="2")), answer("Done"))
+    agent = make_agent(model, make_tool("first", first), make_tool("second", second))
+
+    agent.run("Go")
+
+    assert [message.content for message in model.requests[1][-2:]] == ["one", "two"]
+
+
+def test_one_failing_tool_does_not_affect_the_others() -> None:
+    def fail() -> str:
+        raise RuntimeError("broken")
+
+    model = FakeModel(ask_tools(call("fail", id_="1"), call("ping", id_="2")), answer("Done"))
+    agent = make_agent(model, make_tool("fail", fail), make_tool("ping", lambda: "pong"))
+
+    assert agent.run("Go").text == "Done"
+
+    failed, worked = model.requests[1][-2:]
+    assert isinstance(failed, ToolMessage)
+    assert failed.is_error
+    assert failed.content == "RuntimeError: broken"
+    assert worked.content == "pong"
+
+
+def test_run_continues_until_the_model_answers() -> None:
+    model = FakeModel(*[ask_tools(call("ping")) for _ in range(30)], answer("Done"))
+
+    response = make_agent(model, make_tool("ping", lambda: "pong")).run("Go")
+
+    assert response.text == "Done"
+    assert response.model_calls == 31
+
+
+def test_context_carries_the_conversation_to_the_next_run() -> None:
+    model = FakeModel(answer("Hi Ana"), answer("Ana"))
+    agent = make_agent(model)
+    context = agent.new_context()
+
+    agent.run("I am Ana", context)
+    response = agent.run("Who am I?", context)
+
+    assert [m.role for m in model.requests[1]] == ["system", "user", "assistant", "user"]
+    assert response.messages[0] == UserMessage(content="Who am I?")
+    assert len(response.messages) == 2
+
+
+def test_runs_without_a_context_are_separate() -> None:
+    model = FakeModel(answer("1"), answer("2"))
+    agent = make_agent(model)
+
+    agent.run("One")
+    agent.run("Two")
+
+    assert len(model.requests[1]) == 2
+
+
+def test_cut_off_answer_is_reported() -> None:
+    response = make_agent(FakeModel(answer("Half an ans", "length"))).run("Hi")
+
+    assert response.stop_reason is StopReason.CUT_OFF
+
+
+def test_model_failure_ends_the_run_and_the_context_still_works() -> None:
+    agent = make_agent(FakeModel(ModelError("offline"), answer("Back")))
+    context = agent.new_context()
+
+    failed = agent.run("Hi", context)
+
+    assert failed.stop_reason is StopReason.MODEL_FAILED
+    assert failed.text == "offline"
+    assert agent.run("Hi again", context).text == "Back"
+
+
+def test_ctrl_c_during_a_model_call_cancels_the_run() -> None:
+    agent = make_agent(FakeModel(KeyboardInterrupt(), answer("Back")))
+    context = agent.new_context()
+
+    assert agent.run("Hi", context).stop_reason is StopReason.CANCELLED
+    assert agent.run("Hi again", context).text == "Back"
+
+
+class InterruptingLog(MemoryLog):
+    """Acts as if the user pressed Ctrl-C when the first tool finished."""
+
+    def write(self, event: Event) -> None:
+        super().write(event)
+        if event.type is EventType.TOOL_FINISHED:
+            raise KeyboardInterrupt
+
+
+def test_ctrl_c_during_tools_leaves_a_context_that_still_works() -> None:
+    model = FakeModel(ask_tools(call("ping", id_="1"), call("ping", id_="2")), answer("Back"))
+    log = InterruptingLog()
+    agent = make_agent(model, make_tool("ping", lambda: "pong"), log=log)
+    context = agent.new_context()
+
+    response = agent.run("Go", context)
+
+    assert response.stop_reason is StopReason.CANCELLED
+    assert context.open_calls == ()
+    assert [e.type for e in log.events].count(EventType.TOOL_CANCELLED) == 2
+    assert agent.run("Hi again", context).text == "Back"
+
+
+def test_every_input_and_output_is_logged() -> None:
+    log = MemoryLog()
+    model = FakeModel(ask_tools(call("ping", '{"x": 1}')), answer("Done"))
+
+    def ping(x: int) -> str:
+        return f"pong {x}"
+
+    response = make_agent(model, make_tool("ping", ping), log=log).run("Go")
+
+    assert [event.type for event in log.events] == [
+        EventType.RUN_STARTED,
+        EventType.MODEL_REQUESTED,
+        EventType.MODEL_RESPONDED,
+        EventType.TOOL_STARTED,
+        EventType.TOOL_FINISHED,
+        EventType.MODEL_REQUESTED,
+        EventType.MODEL_RESPONDED,
+        EventType.RUN_FINISHED,
+    ]
+    assert [event.seq for event in log.events] == list(range(1, 9))
+    assert {event.run_id for event in log.events} == {response.run_id}
+
+    data = [event.data for event in log.events]
+    assert data[0]["input"] == "Go"
+    assert data[1]["messages"] == [m.model_dump(mode="json") for m in model.requests[0]]
+    assert data[1]["tools"] == [
+        {"name": "ping", "description": "ping", "parameters": {"type": "object"}}
+    ]
+    assert data[3]["arguments"] == '{"x": 1}'
+    assert data[4]["content"] == "pong 1"
+    assert data[5]["messages"] == [m.model_dump(mode="json") for m in model.requests[1]]
+    assert data[7]["text"] == "Done"
+
+
+def test_two_tools_cannot_share_a_name() -> None:
+    ping = make_tool("ping", lambda: "pong")
+
+    with pytest.raises(ValueError, match="same name"):
+        make_agent(FakeModel(), ping, ping)

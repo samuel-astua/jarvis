@@ -2,7 +2,7 @@
 
 A personal voice agent that runs on hardware at home, using local models.
 
-**Status:** early development. The project is set up, but the agent does not answer yet.
+**Status:** early development. The agent answers typed questions and has two read-only tools.
 
 ## Goals
 
@@ -20,12 +20,28 @@ make check   # formatting, lint, types and tests
 make fix     # format the code and fix simple problems
 ```
 
-The agent harness, `jarvis-agentic-harness`, is in [`harness/`](harness/). To run it:
+The agent harness, `jarvis-agentic-harness`, is in [`harness/`](harness/).
+
+## Run the agent
+
+You need [Ollama](https://ollama.com) with a model that can call tools. Start it in one terminal:
+
+```bash
+ollama pull lfm3:1.7b
+OLLAMA_CONTEXT_LENGTH=16384 ollama serve
+```
+
+Then, in another:
 
 ```bash
 cd harness
-uv run agent --help
+uv run agent "What time is it in Tokyo?"          # one question
+uv run agent                                      # a chat
+uv run agent --steps "What is in groceries.md?"   # also show each message and tool call
 ```
+
+The agent can tell the time and read files in `harness/notes/`. Each run is saved in
+`harness/logs/`, one JSON object per line. Logs contain full conversations. Git ignores both folders.
 
 ## Design
 
