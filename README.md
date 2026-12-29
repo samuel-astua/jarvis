@@ -43,6 +43,17 @@ uv run agent --steps "What is in groceries.md?"   # also show each message and t
 The agent can tell the time and read files in `harness/notes/`. Each run is saved in
 `harness/logs/`, one JSON object per line. Logs contain full conversations. Git ignores both folders.
 
+## Measure the agent
+
+Evals are tasks with a known correct result, written in YAML or JSON. This prints a score:
+
+```bash
+cd harness
+uv run evals run evals/basic.yaml
+```
+
+See [how to write and compare evals](harness/evals/README.md).
+
 ## Design
 
 The main decisions and the reasons behind them are in [`docs/adr/`](docs/adr/).
