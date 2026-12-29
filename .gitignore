@@ -8,7 +8,8 @@ dist/
 # Local settings, secrets and data
 .env
 *.local
-/notes/
+notes/
+logs/
 
 # Computers and editors
 .DS_Store
