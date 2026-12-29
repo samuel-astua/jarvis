@@ -19,11 +19,12 @@ We will check every tool call in a permission gate that runs as a separate proce
 
 Once a run has read untrusted content, any action that sends or changes something needs approval.
 
-An approval covers one exact call and expires. The owner can approve in the web portal, the desktop app, on the phone or by voice. Each rule states which of these methods it accepts, because a voice can be cloned or played back.
+An approval covers one exact call and expires. The owner can approve in the web portal, the desktop app, on the phone or by voice. Every method works for every approval, including spending, unlocking and deleting. Before a voice approval, Jarvis says exactly what it is about to do.
 
 ## Considered alternatives
 
 - **Ask before every write:** safer on paper, but it leads to approval fatigue.
+- **Require an unlocked device for the riskiest actions:** safer, because a voice can be cloned or played back, but the owner prefers to approve everything hands-free.
 - **Let the model judge the risk:** flexible, but the same text that misleads the model could also approve the action.
 
 ## Consequences
@@ -31,4 +32,4 @@ An approval covers one exact call and expires. The owner can approve in the web 
 - A misled model still cannot run a dangerous action alone.
 - Every new tool needs a rule before it works.
 - If the gate is down, no tools run.
-- Approval by voice is convenient but proves less than an unlocked device.
+- A cloned, recorded or overheard voice could approve any action. We accept this risk, and the audit log records how each approval was given.

@@ -14,3 +14,7 @@ A personal voice agent that runs on hardware at home, using local models.
 ## Design
 
 The main decisions and the reasons behind them are in [`docs/adr/`](docs/adr/).
+
+## License
+
+[Apache 2.0](LICENSE)
