@@ -2,28 +2,53 @@
 
 import argparse
 import math
+import os
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from importlib.metadata import version
 from pathlib import Path
 
-from jarvis_harness.agent import Agent, AgentResponse, RunLimits, StopReason
+from jarvis_harness.agent import (
+    AfterCrash,
+    Agent,
+    AgentResponse,
+    RunLimits,
+    StopReason,
+    UnknownOutcomeError,
+)
+from jarvis_harness.context import Context
 from jarvis_harness.default_agent import create_agent
-from jarvis_harness.events import JsonLinesLog
-from jarvis_harness.messages import format_messages
+from jarvis_harness.events import EventStore, FileStore, StoreError
+from jarvis_harness.history import ChatSummary, summarize
+from jarvis_harness.messages import ToolCall, format_messages
 from jarvis_harness.model import ChatCompletionsModel, Model, ModelInfo
+from jarvis_harness.postgres import PostgresStore
 from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS
+
+DATABASE_VARIABLE = "JARVIS_DATABASE_URL"
 
 
 def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="agent", description="Talk to the agent.")
+    parser = argparse.ArgumentParser(
+        prog="agent",
+        description="Talk to the agent.",
+        epilog=f"Chats are saved in files. To save them in Postgres, set {DATABASE_VARIABLE} "
+        "to its address, for example postgresql:///jarvis",
+    )
     parser.add_argument("question", nargs="?", help="leave it out to start a chat")
     parser.add_argument("--model", default="lfm3:1.7b", help="default: %(default)s")
     parser.add_argument(
         "--url", default="http://127.0.0.1:11434/v1", help="model server, default: %(default)s"
     )
     parser.add_argument("--notes", type=Path, default=Path("notes"), help="folder with notes")
-    parser.add_argument("--logs", type=Path, default=Path("logs"), help="folder for the logs")
+    parser.add_argument("--logs", type=Path, default=Path("logs"), help="folder for the chats")
+    parser.add_argument("--list", action="store_true", help="list the saved chats")
+    parser.add_argument(
+        "--resume",
+        metavar="CHAT",
+        help="finish or continue a saved chat: its ID, or `last` for the most recent one",
+    )
     parser.add_argument(
         "--tool-timeout",
         type=_positive(float),
@@ -43,18 +68,79 @@ def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
     )
     options = parser.parse_args(argv)
 
+    try:
+        with _open_store(options.logs) as store:
+            return _run(options, store, model)
+    except (StoreError, UnknownOutcomeError) as error:
+        print(error, file=sys.stderr)
+        return 2
+
+
+def _open_store(folder: Path) -> AbstractContextManager[EventStore]:
+    url = os.environ.get(DATABASE_VARIABLE)
+    return PostgresStore(url) if url else nullcontext(FileStore(folder))
+
+
+def _run(options: argparse.Namespace, store: EventStore, model: Model | None) -> int:
+    if options.list:
+        _show_chats(_saved_chats(store))
+        return 0
     agent = create_agent(
         model or ChatCompletionsModel(ModelInfo(name=options.model, base_url=options.url)),
-        JsonLinesLog(options.logs),
+        store,
         notes=options.notes,
         tool_timeout_seconds=options.tool_timeout,
         limits=RunLimits(seconds=options.max_seconds, tokens=options.max_tokens),
     )
+    context = None
+    if options.resume:
+        chat_id = options.resume
+        if chat_id == "last":
+            chats = _saved_chats(store)
+            if not chats:
+                raise StoreError("There are no saved chats.")
+            chat_id = chats[0].id
+        if finished := agent.resume(chat_id, _ask_after_crash):
+            _show(finished, show_steps=options.steps)
+        context = agent.load(chat_id)
     if options.question is None:
-        return _chat(agent, show_steps=options.steps)
-    response = agent.run(options.question)
+        return _chat(agent, context or agent.new_context(), show_steps=options.steps)
+    response = agent.run(options.question, context)
     _show(response, show_steps=options.steps)
     return 0 if response.stop_reason is StopReason.ANSWERED else 1
+
+
+def _saved_chats(store: EventStore) -> list[ChatSummary]:
+    """Return the chats, the most recent one first. Says how many could not be read."""
+    chats: list[ChatSummary] = []
+    skipped = 0
+    for chat_id in store.context_ids():
+        try:
+            chats.append(summarize(store.read(chat_id)))
+        except StoreError:
+            skipped += 1
+    if skipped:
+        print(f"Skipped {skipped} chats that this version cannot read.", file=sys.stderr)
+    return sorted(chats, key=lambda chat: chat.last_used, reverse=True)
+
+
+def _show_chats(chats: Sequence[ChatSummary]) -> None:
+    for chat in chats:
+        status = "unfinished" if chat.unfinished else "finished"
+        text = " ".join(chat.first_input.split())[:60]
+        print(f"{chat.id}  {chat.last_used.astimezone():%Y-%m-%d %H:%M}  {status:<10}  {text}")
+
+
+def _ask_after_crash(call: ToolCall, request_id: str) -> AfterCrash:
+    print(f"The program stopped while this tool was running: {call.name}({call.arguments})")
+    print(f"It may have done its work. Check before you choose. Request ID: {request_id}")
+    while True:
+        try:
+            choice = input("[r]un it again or [s]kip it? ").strip().lower()
+        except (EOFError, KeyboardInterrupt) as error:
+            raise UnknownOutcomeError(call, request_id) from error
+        if choice in ("r", "s"):
+            return AfterCrash.RUN_AGAIN if choice == "r" else AfterCrash.SKIP
 
 
 def _positive[T: (int, float)](kind: type[T]) -> Callable[[str], T]:
@@ -67,9 +153,8 @@ def _positive[T: (int, float)](kind: type[T]) -> Callable[[str], T]:
     return parse
 
 
-def _chat(agent: Agent, *, show_steps: bool) -> int:
+def _chat(agent: Agent, context: Context, *, show_steps: bool) -> int:
     print("Type a message. Ctrl-C stops an answer, Ctrl-D leaves.")
-    context = agent.new_context()
     while True:
         try:
             text = input("> ").strip()
@@ -89,4 +174,4 @@ def _show(response: AgentResponse, *, show_steps: bool) -> None:
         return
     if response.text:
         print(response.text)
-    print(f"Stopped: {response.stop_reason}", file=sys.stderr)
+    print(response.notice or f"Stopped: {response.stop_reason}", file=sys.stderr)

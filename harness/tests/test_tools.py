@@ -10,7 +10,7 @@ from fakes import call
 from pydantic import Field
 
 from jarvis_harness.messages import ToolCall, ToolMessage
-from jarvis_harness.tools import Tool, Toolbox, get_time_tool, read_note_tool, tool
+from jarvis_harness.tools import RequestId, Tool, Toolbox, get_time_tool, read_note_tool, tool
 
 
 @pytest.fixture
@@ -23,7 +23,7 @@ def notes(tmp_path: Path) -> Path:
 
 
 def run(tested: Tool, call: ToolCall) -> ToolMessage:
-    return next(Toolbox([tested]).run([call]))
+    return next(Toolbox([tested]).run([call], lambda _: "request-1"))
 
 
 def read(notes: Path, name: str) -> ToolMessage:
@@ -169,8 +169,8 @@ def test_the_time_limit_of_a_tool_replaces_the_general_one() -> None:
 
     quick, late = Toolbox([slow], 5), Toolbox([patient], 0.01)
 
-    assert "within 0.05 seconds" in next(quick.run([call("slow")])).content
-    assert next(late.run([call("patient")])).content == "done"
+    assert "within 0.05 seconds" in next(quick.run([call("slow")], lambda _: "request-1")).content
+    assert next(late.run([call("patient")], lambda _: "request-1")).content == "done"
     release.set()
 
 
@@ -180,3 +180,14 @@ def test_a_time_limit_must_be_positive() -> None:
             Toolbox([], seconds)
         with pytest.raises(ValueError, match="more than 0"):
             tool(lambda: "", name="a", description="a", timeout_seconds=seconds)
+
+
+def test_the_model_does_not_see_the_request_id_and_cannot_set_it() -> None:
+    @tool
+    def pay(euros: int, request: RequestId) -> str:
+        """Pay."""
+        return f"{euros} {request}"
+
+    assert "request" not in str(pay.describe())
+    assert run(pay, call("pay", '{"euros": 5}')).content == "5 request-1"
+    assert run(pay, call("pay", '{"euros": 5, "request": "x"}')).is_error

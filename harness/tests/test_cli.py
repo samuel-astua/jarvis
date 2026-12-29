@@ -4,8 +4,13 @@ from pathlib import Path
 import pytest
 from fakes import FakeModel, answer, ask_tools, call
 
-from jarvis_harness.cli import main
+from jarvis_harness.cli import DATABASE_VARIABLE, main
 from jarvis_harness.model import ModelError
+
+
+@pytest.fixture(autouse=True)
+def no_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(DATABASE_VARIABLE, raising=False)
 
 
 def test_version_is_shown(capsys: pytest.CaptureFixture[str]) -> None:
@@ -74,3 +79,62 @@ def test_a_limit_must_be_positive(option: str, capsys: pytest.CaptureFixture[str
         main(["Hi", option, "0"], FakeModel())
 
     assert "more than 0" in capsys.readouterr().err
+
+
+def test_a_saved_chat_can_be_listed_and_continued(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    logs = ["--logs", str(tmp_path)]
+    main(["I am Ana", *logs], FakeModel(answer("Hi")))
+    capsys.readouterr()
+
+    assert main(["--list", *logs], FakeModel()) == 0
+    listed = capsys.readouterr().out
+    assert "finished" in listed
+    assert "I am Ana" in listed
+
+    model = FakeModel(answer("Ana"))
+    assert main(["Who am I?", "--resume", listed.split()[0], *logs], model) == 0
+    assert [m.role for m in model.requests[0]] == ["system", "user", "assistant", "user"]
+    assert main(["Again?", "--resume", "last", *logs], FakeModel(answer("Ana"))) == 0
+    assert len(list(tmp_path.glob("*.jsonl"))) == 1
+
+
+def test_a_chat_that_cannot_be_resumed_is_explained(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for chat, expected in [("last", "no saved chats"), ("../x", "not a chat ID")]:
+        assert main(["--resume", chat, "--logs", str(tmp_path)], FakeModel()) == 2
+        assert expected in capsys.readouterr().err
+
+
+def test_chats_go_to_postgres_when_its_address_is_set(
+    tmp_path: Path,
+    postgres_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv(DATABASE_VARIABLE, postgres_url)
+    logs = ["--logs", str(tmp_path)]
+
+    assert main(["I am Ana", *logs], FakeModel(answer("Hi"))) == 0
+    model = FakeModel(answer("Ana"))
+    assert main(["Who am I?", "--resume", "last", *logs], model) == 0
+
+    assert len(model.requests[0]) == 4
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.setenv(DATABASE_VARIABLE, f"host={tmp_path}")
+    assert main(["Hi", *logs], FakeModel()) == 2
+    assert "Cannot use the database" in capsys.readouterr().err
+
+
+def test_a_cut_off_answer_is_shown_with_the_reason(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = FakeModel(answer("Half an ans", "length"))
+
+    assert main(["Hi", "--logs", str(tmp_path)], model) == 1
+
+    printed = capsys.readouterr()
+    assert printed.out == "Half an ans\n"
+    assert printed.err.startswith("The answer was cut off")

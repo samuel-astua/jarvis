@@ -1,11 +1,12 @@
+import signal
 import threading
 from collections.abc import Callable
 
 import pytest
-from fakes import FakeModel, MemoryLog, answer, ask_tools, call
+from fakes import FakeModel, answer, ask_tools, call
 
 from jarvis_harness.agent import Agent, RunLimits, StopReason
-from jarvis_harness.events import Event, EventType
+from jarvis_harness.events import Event, EventType, MemoryStore
 from jarvis_harness.messages import ToolMessage, Usage, UserMessage
 from jarvis_harness.model import ModelError
 from jarvis_harness.tools import Tool, tool
@@ -15,8 +16,8 @@ def make_tool(name: str, function: Callable[..., str]) -> Tool:
     return tool(function, name=name, description=name)
 
 
-def make_agent(model: FakeModel, *tools: Tool, log: MemoryLog | None = None) -> Agent:
-    return Agent(model, log or MemoryLog(), system_prompt="Be brief.", tools=tools)
+def make_agent(model: FakeModel, *tools: Tool, store: MemoryStore | None = None) -> Agent:
+    return Agent(model, store or MemoryStore(), system_prompt="Be brief.", tools=tools)
 
 
 def test_answer_without_tools_takes_one_model_call() -> None:
@@ -116,10 +117,22 @@ def test_runs_without_a_context_are_separate() -> None:
     assert len(model.requests[1]) == 2
 
 
-def test_cut_off_answer_is_reported() -> None:
-    response = make_agent(FakeModel(answer("Half an ans", "length"))).run("Hi")
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [(5, "reached its limit of 5 tokens"), (4096, "no longer fits in the model")],
+)
+def test_a_cut_off_answer_is_explained(limit: int, expected: str) -> None:
+    # Each fake reply uses 5 output tokens.
+    model = FakeModel(answer("Half an ans", "length"))
+    model.info = model.info.model_copy(update={"max_output_tokens": limit})
+    store = MemoryStore()
+
+    response = make_agent(model, store=store).run("Hi")
 
     assert response.stop_reason is StopReason.CUT_OFF
+    assert response.text == "Half an ans"
+    assert expected in response.notice
+    assert store.events[-1].data["notice"] == response.notice
 
 
 def test_model_failure_ends_the_run_and_the_context_still_works() -> None:
@@ -141,39 +154,51 @@ def test_ctrl_c_during_a_model_call_cancels_the_run() -> None:
     assert agent.run("Hi again", context).text == "Back"
 
 
-class InterruptingLog(MemoryLog):
-    """Acts as if the user pressed Ctrl-C when the first tool finished."""
+class InterruptingStore(MemoryStore):
+    """Presses Ctrl-C while an event of this type is being saved."""
+
+    def __init__(self, type_: EventType) -> None:
+        super().__init__()
+        self._type: EventType | None = type_
 
     def write(self, event: Event) -> None:
+        if event.type is self._type:
+            self._type = None
+            signal.raise_signal(signal.SIGINT)
         super().write(event)
-        if event.type is EventType.TOOL_FINISHED:
-            raise KeyboardInterrupt
 
 
-def test_ctrl_c_during_tools_leaves_a_context_that_still_works() -> None:
-    model = FakeModel(ask_tools(call("ping", id_="1"), call("ping", id_="2")), answer("Back"))
-    log = InterruptingLog()
-    agent = make_agent(model, make_tool("ping", lambda: "pong"), log=log)
+@pytest.mark.parametrize("type_", [t for t in EventType if t is not EventType.RUN_RESUMED])
+def test_ctrl_c_at_any_moment_leaves_a_chat_that_still_works(type_: EventType) -> None:
+    if type_ is EventType.MODEL_FAILED:
+        model = FakeModel(ModelError("offline"), answer("Back"))
+    else:
+        model = FakeModel(ask_tools(call("ping", id_="1"), call("ping", id_="2")), answer("Back"))
+    store = InterruptingStore(type_)
+    agent = make_agent(model, make_tool("ping", lambda: "pong"), store=store)
     context = agent.new_context()
 
     response = agent.run("Go", context)
 
-    assert response.stop_reason is StopReason.CANCELLED
+    if type_ is not EventType.RUN_FINISHED:
+        assert response.stop_reason is StopReason.CANCELLED
     assert context.open_calls == ()
-    assert [e.type for e in log.events].count(EventType.TOOL_CANCELLED) == 2
-    assert agent.run("Hi again", context).text == "Back"
+    assert agent.load(context.id).messages == context.messages
+    model = FakeModel(answer("Back"))
+    assert make_agent(model, store=store).run("Hi again", context).text == "Back"
+    assert agent.load(context.id).messages == context.messages
 
 
 def test_every_input_and_output_is_logged() -> None:
-    log = MemoryLog()
+    store = MemoryStore()
     model = FakeModel(ask_tools(call("ping", '{"x": 1}')), answer("Done"))
 
     def ping(x: int) -> str:
         return f"pong {x}"
 
-    response = make_agent(model, make_tool("ping", ping), log=log).run("Go")
+    response = make_agent(model, make_tool("ping", ping), store=store).run("Go")
 
-    assert [event.type for event in log.events] == [
+    assert [event.type for event in store.events] == [
         EventType.RUN_STARTED,
         EventType.MODEL_REQUESTED,
         EventType.MODEL_RESPONDED,
@@ -183,10 +208,10 @@ def test_every_input_and_output_is_logged() -> None:
         EventType.MODEL_RESPONDED,
         EventType.RUN_FINISHED,
     ]
-    assert [event.seq for event in log.events] == list(range(1, 9))
-    assert {event.run_id for event in log.events} == {response.run_id}
+    assert [event.seq for event in store.events] == list(range(1, 9))
+    assert {event.run_id for event in store.events} == {response.run_id}
 
-    data = [event.data for event in log.events]
+    data = [event.data for event in store.events]
     assert data[0]["input"] == "Go"
     assert data[1]["messages"] == [m.model_dump(mode="json") for m in model.requests[0]]
     assert data[1]["tools"] == [
@@ -239,10 +264,10 @@ def test_a_slow_tool_is_stopped_at_its_time_limit_and_the_run_continues() -> Non
         return "too late"
 
     model = FakeModel(ask_tools(call("slow", id_="1"), call("ping", id_="2")), answer("Done"))
-    log = MemoryLog()
+    store = MemoryStore()
     agent = Agent(
         model,
-        log,
+        store,
         system_prompt="",
         tools=[make_tool("slow", slow), make_tool("ping", lambda: "pong")],
         tool_timeout_seconds=0.05,
@@ -255,7 +280,7 @@ def test_a_slow_tool_is_stopped_at_its_time_limit_and_the_run_continues() -> Non
     late, worked = model.requests[1][-2:]
     assert "no result within 0.05 seconds" in late.content
     assert worked.content == "pong"
-    finished = [e.data for e in log.events if e.type is EventType.TOOL_FINISHED]
+    finished = [e.data for e in store.events if e.type is EventType.TOOL_FINISHED]
     assert [data["is_error"] for data in finished] == [False, True]
 
 
@@ -263,7 +288,7 @@ def run_with_limits(limits: RunLimits) -> tuple[StopReason, str, FakeModel]:
     model = FakeModel(ask_tools(call("ping")), ask_tools(call("ping")), answer("Done"))
     agent = Agent(
         model,
-        MemoryLog(),
+        MemoryStore(),
         system_prompt="",
         tools=[make_tool("ping", lambda: "pong")],
         limits=limits,
@@ -291,7 +316,7 @@ def test_a_run_ends_with_a_clear_reason_at_its_time_limit() -> None:
 
 def test_an_answer_is_kept_even_if_it_goes_over_the_limit() -> None:
     agent = Agent(
-        FakeModel(answer("Hello")), MemoryLog(), system_prompt="", limits=RunLimits(tokens=1)
+        FakeModel(answer("Hello")), MemoryStore(), system_prompt="", limits=RunLimits(tokens=1)
     )
 
     assert agent.run("Hi").stop_reason is StopReason.ANSWERED
@@ -301,7 +326,7 @@ def test_a_chat_can_continue_after_a_limit() -> None:
     model = FakeModel(ask_tools(call("ping")), answer("Back"))
     agent = Agent(
         model,
-        MemoryLog(),
+        MemoryStore(),
         system_prompt="",
         tools=[make_tool("ping", lambda: "pong")],
         limits=RunLimits(tokens=10),

@@ -19,12 +19,25 @@ from jarvis_harness.messages import ToolCall, ToolMessage
 DEFAULT_TIMEOUT_SECONDS = 30.0
 
 
+class RequestId(str):
+    """The unique ID of a tool call.
+
+    A tool that takes an argument of this type receives the ID. The model does not see it. The ID
+    stays the same when a call is repeated after a crash, so a tool can recognize work it already
+    did.
+    """
+
+    __slots__ = ()
+
+
 @dataclass(frozen=True)
 class Tool:
     """Something the model can ask for. Usually made from a function with `tool`.
 
     `arguments` checks what the model sends, and is also the schema that the model sees.
     Without `timeout_seconds`, the time limit of the agent applies.
+    `safe_to_repeat` means that running it twice does no harm, such as when it only reads. After a
+    crash, only these tools run again without asking.
     """
 
     name: str
@@ -32,6 +45,8 @@ class Tool:
     arguments: type[BaseModel]
     function: Callable[..., str]
     timeout_seconds: float | None = None
+    safe_to_repeat: bool = False
+    request_id_argument: str | None = None
 
     def __post_init__(self) -> None:
         if self.timeout_seconds is not None:
@@ -43,7 +58,7 @@ class Tool:
         schema.pop("title", None)
         return {"name": self.name, "description": self.description, "parameters": schema}
 
-    def run(self, call: ToolCall) -> str:
+    def run(self, call: ToolCall, request_id: str) -> str:
         """Check the arguments of a call and run the function."""
         try:
             checked = self.arguments.model_validate(call.parse_arguments())
@@ -51,9 +66,10 @@ class Tool:
             raise InvalidCallError(self._explain(error)) from error
         except ValueError as error:
             raise InvalidCallError(f"Invalid arguments for {self.name}: {error}") from error
-        return self.function(
-            **{name: getattr(checked, name) for name in type(checked).model_fields}
-        )
+        values = {name: getattr(checked, name) for name in type(checked).model_fields}
+        if self.request_id_argument:
+            values[self.request_id_argument] = RequestId(request_id)
+        return self.function(**values)
 
     def _explain(self, error: ValidationError) -> str:
         problems: list[str] = []
@@ -91,12 +107,17 @@ def tool(
     name: str | None = None,
     description: str | None = None,
     timeout_seconds: float | None = None,
+    safe_to_repeat: bool = False,
 ) -> Tool: ...
 
 
 @overload
 def tool(
-    *, name: str | None = None, description: str | None = None, timeout_seconds: float | None = None
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    timeout_seconds: float | None = None,
+    safe_to_repeat: bool = False,
 ) -> Callable[[Callable[..., str]], Tool]: ...
 
 
@@ -107,6 +128,7 @@ def tool(
     name: str | None = None,
     description: str | None = None,
     timeout_seconds: float | None = None,
+    safe_to_repeat: bool = False,
 ) -> Tool | Callable[[Callable[..., str]], Tool]:
     """Turn a function into a tool. Use it as `@tool` or `@tool(timeout_seconds=5)`.
 
@@ -119,28 +141,43 @@ def tool(
         text = description or inspect.getdoc(function)
         if not text:
             raise TypeError(f"The tool {tool_name} needs a docstring, so that the model knows it.")
-        arguments = _arguments_model(tool_name, function)
-        return Tool(tool_name, text, arguments, function, timeout_seconds)
+        arguments, request_id_argument = _arguments_model(tool_name, function)
+        return Tool(
+            tool_name,
+            text,
+            arguments,
+            function,
+            timeout_seconds,
+            safe_to_repeat,
+            request_id_argument,
+        )
 
     return make if function is None else make(function)
 
 
-def _arguments_model(tool_name: str, function: Callable[..., str]) -> type[BaseModel]:
+def _arguments_model(
+    tool_name: str, function: Callable[..., str]
+) -> tuple[type[BaseModel], str | None]:
+    """Return the arguments the model sends, and the name of the one that takes the request ID."""
     hints = get_type_hints(function, include_extras=True)
     fields: dict[str, Any] = {}
+    request_id_argument: str | None = None
     for name, parameter in inspect.signature(function).parameters.items():
         if parameter.kind not in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY):
             raise TypeError(f"The tool {tool_name} has an argument that cannot be named: {name}.")
         if name not in hints:
             raise TypeError(f"The argument {name} of the tool {tool_name} needs a type.")
         hint = hints[name]
+        if hint is RequestId:
+            request_id_argument = name
+            continue
         texts = [extra for extra in get_args(hint)[1:] if isinstance(extra, str)]
         if get_origin(hint) is Annotated and texts:
             hint = Annotated[hint, Field(description=" ".join(texts))]
         required = parameter.default is parameter.empty
         fields[name] = (hint, ... if required else parameter.default)
     config = ConfigDict(extra="forbid", protected_namespaces=())
-    return create_model(tool_name, __config__=config, **fields)
+    return create_model(tool_name, __config__=config, **fields), request_id_argument
 
 
 def _check_timeout(seconds: float) -> None:
@@ -164,7 +201,9 @@ class Toolbox:
     def tools(self) -> tuple[Tool, ...]:
         return tuple(self._tools.values())
 
-    def run(self, calls: Sequence[ToolCall]) -> Iterator[ToolMessage]:
+    def run(
+        self, calls: Sequence[ToolCall], request_id: Callable[[ToolCall], str]
+    ) -> Iterator[ToolMessage]:
         """Run the calls at the same time and return each result as soon as it is ready.
 
         Every call gets a result: a failure or a timeout becomes an error the model can read.
@@ -176,7 +215,7 @@ class Toolbox:
         waiting = {call.id: call for call in calls}
 
         def work(call: ToolCall) -> None:
-            results.put(self._result(call))
+            results.put(self._result(call, request_id(call)))
 
         for call in calls:
             threading.Thread(target=work, args=(call,), daemon=True).start()
@@ -201,19 +240,25 @@ class Toolbox:
             if waiting.pop(result.tool_call_id, None):
                 yield result
 
+    def is_safe_to_repeat(self, call: ToolCall) -> bool:
+        tool = self._tools.get(call.name)
+        return tool is None or tool.safe_to_repeat  # An unknown tool never runs.
+
     def _timeout(self, call: ToolCall) -> float:
         tool = self._tools.get(call.name)
         return (
             self._timeout_seconds if tool is None else tool.timeout_seconds or self._timeout_seconds
         )
 
-    def _result(self, call: ToolCall) -> ToolMessage:
+    def _result(self, call: ToolCall, request_id: str) -> ToolMessage:
         tool = self._tools.get(call.name)
         if tool is None:
             names = ", ".join(self._tools) or "none"
             return _error(call, f"There is no tool named {call.name!r}. Available tools: {names}.")
         try:
-            return ToolMessage(tool_call_id=call.id, name=call.name, content=tool.run(call))
+            return ToolMessage(
+                tool_call_id=call.id, name=call.name, content=tool.run(call, request_id)
+            )
         except InvalidCallError as error:
             return _error(call, str(error))
         except Exception as error:
@@ -227,7 +272,7 @@ def _error(call: ToolCall, text: str) -> ToolMessage:
 def get_time_tool(now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Tool:
     """Create the tool that tells the time. Tests can pass a fixed clock."""
 
-    @tool
+    @tool(safe_to_repeat=True)
     def get_time(
         timezone: Annotated[str, "IANA name, for example Europe/Paris"],
     ) -> str:
@@ -250,7 +295,7 @@ def read_note_tool(folder: Path) -> Tool:
     def is_note(path: Path) -> bool:
         return path.resolve().is_relative_to(root) and path.is_file()
 
-    @tool
+    @tool(safe_to_repeat=True)
     def read_note(
         name: Annotated[str, "File name of the note, for example groceries.md"],
     ) -> str:

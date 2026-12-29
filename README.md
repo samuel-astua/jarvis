@@ -13,7 +13,8 @@ A personal voice agent that runs on hardware at home, using local models.
 
 ## Development
 
-You need [uv](https://docs.astral.sh/uv/) and `make`. uv downloads the right Python version.
+You need [uv](https://docs.astral.sh/uv/) and `make`. uv downloads the right Python version. The
+Postgres tests start their own temporary server, and are skipped if Postgres is not installed.
 
 ```bash
 make check   # formatting, lint, types and tests
@@ -43,8 +44,32 @@ uv run agent --steps "What is in groceries.md?"   # also show each message and t
 Each tool has a time limit of 30 seconds, which `--tool-timeout` changes. A run has no limit unless
 you set one with `--max-seconds` or `--max-tokens`.
 
-The agent can tell the time and read files in `harness/notes/`. Each run is saved in
-`harness/logs/`, one JSON object per line. Logs contain full conversations. Git ignores both folders.
+The agent can tell the time and read files in `harness/notes/`.
+
+Each chat is saved in `harness/logs/`, one JSON object per line. The files contain full
+conversations. Git ignores both folders. A saved chat can be continued, even after a crash:
+
+```bash
+uv run agent --list                        # the saved chats
+uv run agent --resume last                 # finish the last run if needed, then keep chatting
+uv run agent --resume CHAT_ID "And now?"   # one more question in a saved chat
+```
+
+Finished tools never run again. If a tool was running when the program stopped, the agent repeats it
+only if it is marked as safe to repeat, such as reading a note. Otherwise it asks you.
+
+### Save chats in Postgres
+
+Files are the default and need no setup. Use Postgres when several programs or machines need the same
+chats. Create a database and give the agent its address; it creates the table itself:
+
+```bash
+createdb jarvis
+export JARVIS_DATABASE_URL=postgresql:///jarvis
+uv run agent "What time is it in Tokyo?"
+```
+
+Chats saved in files do not move to Postgres. Use `unset JARVIS_DATABASE_URL` to go back to files.
 
 ## Measure the agent
 

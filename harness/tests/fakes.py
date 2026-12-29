@@ -1,8 +1,7 @@
-"""Stand-ins for the model and the log, so that tests need no GPU and no files."""
+"""A stand-in for the model, so that tests need no GPU."""
 
 from collections.abc import Sequence
 
-from jarvis_harness.events import Event
 from jarvis_harness.messages import AssistantMessage, Message, ToolCall, Usage
 from jarvis_harness.model import ModelInfo, ModelResponse
 from jarvis_harness.tools import Tool
@@ -22,16 +21,6 @@ class FakeModel:
         if isinstance(reply, BaseException):
             raise reply
         return reply
-
-
-class MemoryLog:
-    """Keeps events in a list."""
-
-    def __init__(self) -> None:
-        self.events: list[Event] = []
-
-    def write(self, event: Event) -> None:
-        self.events.append(event)
 
 
 def answer(text: str, finish_reason: str = "stop") -> ModelResponse:

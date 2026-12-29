@@ -13,7 +13,7 @@ from jarvis_evals.runner import AgentTarget, run_suite
 from jarvis_evals.suite import Suite, SuiteError, load_suite
 from jarvis_harness.agent import Agent
 from jarvis_harness.default_agent import create_agent
-from jarvis_harness.events import EventLog
+from jarvis_harness.events import EventStore
 from jarvis_harness.model import Model, ModelError, ModelResponse
 
 SHIPPED = sorted((Path(__file__).parent.parent / "evals").glob("*.yaml"))
@@ -213,9 +213,15 @@ def test_a_report_survives_a_trip_through_json() -> None:
 def test_the_suite_sets_the_time_limit_for_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     limits: list[float] = []
 
-    def spy(model: Model, log: EventLog, *, tool_timeout_seconds: float, **others: Any) -> Agent:  # noqa: ANN401
+    def spy(
+        model: Model,
+        store: EventStore,
+        *,
+        tool_timeout_seconds: float,
+        **others: Any,  # noqa: ANN401
+    ) -> Agent:
         limits.append(tool_timeout_seconds)
-        return create_agent(model, log, tool_timeout_seconds=tool_timeout_seconds, **others)
+        return create_agent(model, store, tool_timeout_seconds=tool_timeout_seconds, **others)
 
     monkeypatch.setattr("jarvis_evals.runner.create_agent", spy)
 

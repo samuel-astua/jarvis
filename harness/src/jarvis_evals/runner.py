@@ -22,7 +22,7 @@ from jarvis_evals.report import Report, Trial
 from jarvis_evals.suite import Case, Suite
 from jarvis_harness.agent import AgentResponse, StopReason
 from jarvis_harness.default_agent import create_agent
-from jarvis_harness.events import Event
+from jarvis_harness.events import MemoryStore
 from jarvis_harness.messages import AssistantMessage, Message, Usage, UserMessage
 from jarvis_harness.model import Model, ModelInfo, ModelResponse
 from jarvis_harness.tools import Tool
@@ -57,7 +57,7 @@ class AgentTarget:
                 (Path(folder) / name).write_text(text, encoding="utf-8")
             agent = create_agent(
                 _LimitedModel(self._model, suite.max_model_calls),
-                _NoLog(),
+                MemoryStore(),  # The report already holds every message.
                 notes=Path(folder),
                 now=lambda: suite.time,
                 tool_timeout_seconds=suite.tool_timeout_seconds,
@@ -91,13 +91,6 @@ class _LimitedModel:
             raise TooManyCallsError
         self._calls_left -= 1
         return self._model.complete(messages, tools)
-
-
-class _NoLog:
-    """The report already holds every message, so the evals need no separate log."""
-
-    def write(self, event: Event) -> None:
-        pass
 
 
 def run_suite(
