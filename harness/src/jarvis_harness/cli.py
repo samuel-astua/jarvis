@@ -174,4 +174,4 @@ def _show(response: AgentResponse, *, show_steps: bool) -> None:
         return
     if response.text:
         print(response.text)
-    print(f"Stopped: {response.stop_reason}", file=sys.stderr)
+    print(response.notice or f"Stopped: {response.stop_reason}", file=sys.stderr)

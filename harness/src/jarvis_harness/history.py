@@ -29,6 +29,7 @@ class RunState:
     usage: Usage = field(default_factory=Usage)
     seconds: float = 0
     finish_reason: str = ""
+    reply_tokens: int = 0
     started_calls: set[str] = field(default_factory=set[str])
     results: dict[str, ToolMessage] = field(default_factory=dict[str, ToolMessage])
 
@@ -85,6 +86,7 @@ class History:
                 response = ModelResponse.model_validate(event.data)
                 run.usage += response.usage
                 run.finish_reason = response.finish_reason
+                run.reply_tokens = response.usage.output_tokens
                 run.started_calls, run.results = set(), {}
                 self.context.add(response.message)
             case EventType.TOOL_STARTED:

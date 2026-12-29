@@ -43,11 +43,15 @@ NO_LIMITS = RunLimits()
 
 
 class AgentResponse(Record):
-    """The result of one run, with every message it added to the context."""
+    """The result of one run, with every message it added to the context.
+
+    `notice` tells the user why an answer is incomplete.
+    """
 
     run_id: str
     text: str
     stop_reason: StopReason
+    notice: str = ""
     messages: tuple[Message, ...]
     model_calls: int
     usage: Usage
@@ -207,9 +211,11 @@ class _Run:
                     self._run_tools(calls)
                 last = self._context.messages[-1]
                 if last.role == "assistant":
-                    cut_off = self._state.finish_reason == "length"
-                    reason = StopReason.CUT_OFF if cut_off else StopReason.ANSWERED
-                    return self._finish(last.content, reason)
+                    if self._state.finish_reason == "length":
+                        return self._finish(
+                            last.content, StopReason.CUT_OFF, self._cut_off_notice()
+                        )
+                    return self._finish(last.content, StopReason.ANSWERED)
                 if limit := self._reached_limit():
                     reason, text = limit
                     return self._finish(text, reason)
@@ -257,11 +263,22 @@ class _Run:
             )
         return None
 
-    def _finish(self, text: str, reason: StopReason) -> AgentResponse:
+    def _cut_off_notice(self) -> str:
+        """Models report the same reason for both limits, so the token count tells them apart."""
+        limit = self._model.info.max_output_tokens
+        if self._state.reply_tokens >= limit:
+            return (
+                f"The answer was cut off because the model reached its limit of {limit:,} tokens "
+                "for one reply, which includes its reasoning."
+            )
+        return "The answer was cut off, probably because the chat no longer fits in the model."
+
+    def _finish(self, text: str, reason: StopReason, notice: str = "") -> AgentResponse:
         state = self._state
         data: dict[str, JsonValue] = {
             "text": text,
             "stop_reason": reason.value,
+            "notice": notice,
             "model_calls": state.model_calls,
             "usage": state.usage.model_dump(mode="json"),
         }
@@ -271,6 +288,7 @@ class _Run:
             run_id=self._id,
             text=text,
             stop_reason=reason,
+            notice=notice,
             messages=self._context.messages[state.first_message :],
             model_calls=state.model_calls,
             usage=state.usage,

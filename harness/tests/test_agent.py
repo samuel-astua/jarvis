@@ -117,10 +117,22 @@ def test_runs_without_a_context_are_separate() -> None:
     assert len(model.requests[1]) == 2
 
 
-def test_cut_off_answer_is_reported() -> None:
-    response = make_agent(FakeModel(answer("Half an ans", "length"))).run("Hi")
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [(5, "reached its limit of 5 tokens"), (4096, "no longer fits in the model")],
+)
+def test_a_cut_off_answer_is_explained(limit: int, expected: str) -> None:
+    # Each fake reply uses 5 output tokens.
+    model = FakeModel(answer("Half an ans", "length"))
+    model.info = model.info.model_copy(update={"max_output_tokens": limit})
+    store = MemoryStore()
+
+    response = make_agent(model, store=store).run("Hi")
 
     assert response.stop_reason is StopReason.CUT_OFF
+    assert response.text == "Half an ans"
+    assert expected in response.notice
+    assert store.events[-1].data["notice"] == response.notice
 
 
 def test_model_failure_ends_the_run_and_the_context_still_works() -> None:

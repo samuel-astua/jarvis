@@ -126,3 +126,15 @@ def test_chats_go_to_postgres_when_its_address_is_set(
     monkeypatch.setenv(DATABASE_VARIABLE, f"host={tmp_path}")
     assert main(["Hi", *logs], FakeModel()) == 2
     assert "Cannot use the database" in capsys.readouterr().err
+
+
+def test_a_cut_off_answer_is_shown_with_the_reason(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = FakeModel(answer("Half an ans", "length"))
+
+    assert main(["Hi", "--logs", str(tmp_path)], model) == 1
+
+    printed = capsys.readouterr()
+    assert printed.out == "Half an ans\n"
+    assert printed.err.startswith("The answer was cut off")
