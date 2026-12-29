@@ -1,7 +1,7 @@
 {
-  "name": "mina",
+  "name": "jarvis",
   "version": "1.0.0",
-  "description": "MINA is an open source, native, privacy-first, locally powered AI agent. Built with modularity and intelligence at its core, MINA integrates voice interaction, neural network-driven decision-making, and seamless system automation—all while keeping your data secure and local.",
+  "description": "A personal voice assistant that runs on local models",
   "main": "index.js",
   "directories": {
     "doc": "docs"
@@ -13,14 +13,14 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/samuelastua/mina.git"
+    "url": "git+https://github.com/samuel-astua/jarvis.git"
   },
   "author": "",
   "license": "ISC",
   "bugs": {
-    "url": "https://github.com/samuelastua/mina/issues"
+    "url": "https://github.com/samuel-astua/jarvis/issues"
   },
-  "homepage": "https://github.com/samuelastua/mina#readme",
+  "homepage": "https://github.com/samuel-astua/jarvis#readme",
   "devDependencies": {
     "@langchain/community": "^0.3.41",
     "@langchain/core": "^0.3.47",

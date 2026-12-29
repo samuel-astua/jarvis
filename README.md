@@ -1,9 +1,18 @@
-# MINA: My Intelligent Neural Agent
+# Jarvis
 
-MINA is an open source, native, privacy-first, locally powered AI agent. Built with modularity and intelligence at its core, MINA integrates voice interaction, neural network-driven decision-making, and seamless system automation—all while keeping your data secure and local.
+A personal voice assistant that runs on hardware at home, using local models.
 
-## Features
-- **Voice Interaction**: Wake word detection, speech-to-text, and text-to-speech.  
-- **Neural Intelligence**: Powered by state-of-the-art LLMs like Mistral and Llama.  
-- **System Automation**: Open apps, manage files, and control IoT devices.  
-- **Privacy-First**: No cloud dependencies, no data leaks.  
+**Status:** early design. There is nothing to run yet.
+
+## Goals
+
+- **Local:** speech, reasoning and memory run at home, with no cloud models.
+- **Built from scratch:** a custom agent harness, without an agent framework.
+- **Safe by default:** every action passes a permission gate, and risky ones need approval.
+- **Voice first:** start on a Linux PC, then add the phone and the home.
+
+This project was previously called MINA. The files in [`docs/`](docs/) are from that earlier design.
+
+## License
+
+[MIT](LICENSE)
