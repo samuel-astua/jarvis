@@ -40,6 +40,9 @@ uv run agent                                      # a chat
 uv run agent --steps "What is in groceries.md?"   # also show each message and tool call
 ```
 
+Each tool has a time limit of 30 seconds, which `--tool-timeout` changes. A run has no limit unless
+you set one with `--max-seconds` or `--max-tokens`.
+
 The agent can tell the time and read files in `harness/notes/`. Each run is saved in
 `harness/logs/`, one JSON object per line. Logs contain full conversations. Git ignores both folders.
 

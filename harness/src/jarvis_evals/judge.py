@@ -84,7 +84,7 @@ class Judge:
         tool = Tool(
             name=name,
             description="Give your decision.",
-            parameters=kind.model_json_schema(),
+            arguments=kind,
             function=str,  # Never run: only the arguments are used.
         )
         messages = [

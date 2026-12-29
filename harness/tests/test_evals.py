@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fakes import FakeModel, answer, ask_tools, call
@@ -10,7 +11,10 @@ from jarvis_evals.judge import Judge
 from jarvis_evals.report import Report, format_comparison
 from jarvis_evals.runner import AgentTarget, run_suite
 from jarvis_evals.suite import Suite, SuiteError, load_suite
-from jarvis_harness.model import ModelError, ModelResponse
+from jarvis_harness.agent import Agent
+from jarvis_harness.default_agent import create_agent
+from jarvis_harness.events import EventLog
+from jarvis_harness.model import Model, ModelError, ModelResponse
 
 SHIPPED = sorted((Path(__file__).parent.parent / "evals").glob("*.yaml"))
 
@@ -204,3 +208,18 @@ def test_a_report_survives_a_trip_through_json() -> None:
 
     assert Report.model_validate_json(report.model_dump_json()) == report
     assert json.loads(report.model_dump_json())["trials"][0]["case_id"] == "a"
+
+
+def test_the_suite_sets_the_time_limit_for_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    limits: list[float] = []
+
+    def spy(model: Model, log: EventLog, *, tool_timeout_seconds: float, **others: Any) -> Agent:  # noqa: ANN401
+        limits.append(tool_timeout_seconds)
+        return create_agent(model, log, tool_timeout_seconds=tool_timeout_seconds, **others)
+
+    monkeypatch.setattr("jarvis_evals.runner.create_agent", spy)
+
+    run(suite([CASE], tool_timeout_seconds=7), answer("Hi"))
+    run(suite([CASE]), answer("Hi"))
+
+    assert limits == [7, 30]

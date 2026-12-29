@@ -1,39 +1,162 @@
 """Tools that the agent can run."""
 
-from collections.abc import Callable, Mapping, Sequence
+import inspect
+import threading
+import time
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from queue import Empty, Queue
+from typing import Annotated, Any, get_args, get_origin, get_type_hints, overload
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, create_model
+from pydantic.json_schema import GenerateJsonSchema
 
 from jarvis_harness.messages import ToolCall, ToolMessage
+
+DEFAULT_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
 class Tool:
-    """A function the model can ask for. `parameters` is a JSON schema."""
+    """Something the model can ask for. Usually made from a function with `tool`.
+
+    `arguments` checks what the model sends, and is also the schema that the model sees.
+    Without `timeout_seconds`, the time limit of the agent applies.
+    """
 
     name: str
     description: str
-    parameters: Mapping[str, JsonValue]
+    arguments: type[BaseModel]
     function: Callable[..., str]
+    timeout_seconds: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.timeout_seconds is not None:
+            _check_timeout(self.timeout_seconds)
 
     def describe(self) -> dict[str, JsonValue]:
         """Return what the model is told about this tool."""
-        return {
-            "name": self.name,
-            "description": self.description,
-            "parameters": dict(self.parameters),
-        }
+        schema = self.arguments.model_json_schema(schema_generator=_SchemaWithoutTitles)
+        schema.pop("title", None)
+        return {"name": self.name, "description": self.description, "parameters": schema}
+
+    def run(self, call: ToolCall) -> str:
+        """Check the arguments of a call and run the function."""
+        try:
+            checked = self.arguments.model_validate(call.parse_arguments())
+        except ValidationError as error:
+            raise InvalidCallError(self._explain(error)) from error
+        except ValueError as error:
+            raise InvalidCallError(f"Invalid arguments for {self.name}: {error}") from error
+        return self.function(
+            **{name: getattr(checked, name) for name in type(checked).model_fields}
+        )
+
+    def _explain(self, error: ValidationError) -> str:
+        problems: list[str] = []
+        for item in error.errors():
+            name = ".".join(str(part) for part in item["loc"])
+            match item["type"]:
+                case "missing":
+                    problems.append(f"`{name}` is missing")
+                case "extra_forbidden":
+                    problems.append(f"`{name}` is not known")
+                case _:
+                    problems.append(f"`{name}`: {item['msg']}")
+        known = ", ".join(f"`{name}`" for name in self.arguments.model_fields) or "none"
+        return (
+            f"Invalid arguments for {self.name}: {'; '.join(problems)}. Known arguments: {known}."
+        )
+
+
+class InvalidCallError(Exception):
+    """The model asked for something that cannot be run. The message tells it how to fix that."""
+
+
+class _SchemaWithoutTitles(GenerateJsonSchema):
+    """Leaves out titles, which only repeat the names."""
+
+    def field_title_should_be_set(self, schema: Any) -> bool:  # noqa: ANN401
+        return False
+
+
+@overload
+def tool(
+    function: Callable[..., str],
+    /,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    timeout_seconds: float | None = None,
+) -> Tool: ...
+
+
+@overload
+def tool(
+    *, name: str | None = None, description: str | None = None, timeout_seconds: float | None = None
+) -> Callable[[Callable[..., str]], Tool]: ...
+
+
+def tool(
+    function: Callable[..., str] | None = None,
+    /,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    timeout_seconds: float | None = None,
+) -> Tool | Callable[[Callable[..., str]], Tool]:
+    """Turn a function into a tool. Use it as `@tool` or `@tool(timeout_seconds=5)`.
+
+    The name, the docstring and the types of the function become what the model sees.
+    `Annotated[str, "..."]` describes an argument.
+    """
+
+    def make(function: Callable[..., str]) -> Tool:
+        tool_name = name or function.__name__
+        text = description or inspect.getdoc(function)
+        if not text:
+            raise TypeError(f"The tool {tool_name} needs a docstring, so that the model knows it.")
+        arguments = _arguments_model(tool_name, function)
+        return Tool(tool_name, text, arguments, function, timeout_seconds)
+
+    return make if function is None else make(function)
+
+
+def _arguments_model(tool_name: str, function: Callable[..., str]) -> type[BaseModel]:
+    hints = get_type_hints(function, include_extras=True)
+    fields: dict[str, Any] = {}
+    for name, parameter in inspect.signature(function).parameters.items():
+        if parameter.kind not in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY):
+            raise TypeError(f"The tool {tool_name} has an argument that cannot be named: {name}.")
+        if name not in hints:
+            raise TypeError(f"The argument {name} of the tool {tool_name} needs a type.")
+        hint = hints[name]
+        texts = [extra for extra in get_args(hint)[1:] if isinstance(extra, str)]
+        if get_origin(hint) is Annotated and texts:
+            hint = Annotated[hint, Field(description=" ".join(texts))]
+        required = parameter.default is parameter.empty
+        fields[name] = (hint, ... if required else parameter.default)
+    config = ConfigDict(extra="forbid", protected_namespaces=())
+    return create_model(tool_name, __config__=config, **fields)
+
+
+def _check_timeout(seconds: float) -> None:
+    if not 0 < seconds <= threading.TIMEOUT_MAX:
+        raise ValueError("A tool time limit must be more than 0 seconds.")
 
 
 class Toolbox:
-    """The tools available to an agent. Tools may run at the same time, in threads."""
+    """The tools available to an agent."""
 
-    def __init__(self, tools: Sequence[Tool] = ()) -> None:
+    def __init__(
+        self, tools: Sequence[Tool] = (), timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    ) -> None:
+        _check_timeout(timeout_seconds)
         self._tools = {tool.name: tool for tool in tools}
+        self._timeout_seconds = timeout_seconds
         if len(self._tools) != len(tools):
             raise ValueError("Two tools have the same name.")
 
@@ -41,35 +164,74 @@ class Toolbox:
     def tools(self) -> tuple[Tool, ...]:
         return tuple(self._tools.values())
 
-    def run(self, call: ToolCall) -> ToolMessage:
-        """Run a tool call. A failure becomes a result that the model can read."""
-        try:
-            content, is_error = self._run(call), False
-        except Exception as error:
-            content, is_error = f"{type(error).__name__}: {error}", True
-        return ToolMessage(tool_call_id=call.id, name=call.name, content=content, is_error=is_error)
+    def run(self, calls: Sequence[ToolCall]) -> Iterator[ToolMessage]:
+        """Run the calls at the same time and return each result as soon as it is ready.
 
-    def _run(self, call: ToolCall) -> str:
+        Every call gets a result: a failure or a timeout becomes an error the model can read.
+        Python cannot stop a thread, so a tool that timed out may still finish later. Its result is
+        then ignored. The threads are daemons, so a stuck tool does not keep the program open.
+        """
+        results: Queue[ToolMessage] = Queue()
+        started = time.monotonic()
+        waiting = {call.id: call for call in calls}
+
+        def work(call: ToolCall) -> None:
+            results.put(self._result(call))
+
+        for call in calls:
+            threading.Thread(target=work, args=(call,), daemon=True).start()
+        while waiting:
+            next_deadline = started + min(self._timeout(call) for call in waiting.values())
+            try:
+                result = results.get(timeout=max(0, next_deadline - time.monotonic()))
+            except Empty:
+                late = [
+                    call
+                    for call in waiting.values()
+                    if time.monotonic() >= started + self._timeout(call)
+                ]
+                for call in late:
+                    del waiting[call.id]
+                    yield _error(
+                        call,
+                        f"Timed out: {call.name} gave no result within {self._timeout(call):g} "
+                        "seconds. It may still finish in the background.",
+                    )
+                continue
+            if waiting.pop(result.tool_call_id, None):
+                yield result
+
+    def _timeout(self, call: ToolCall) -> float:
+        tool = self._tools.get(call.name)
+        return (
+            self._timeout_seconds if tool is None else tool.timeout_seconds or self._timeout_seconds
+        )
+
+    def _result(self, call: ToolCall) -> ToolMessage:
         tool = self._tools.get(call.name)
         if tool is None:
             names = ", ".join(self._tools) or "none"
-            raise LookupError(f"There is no tool named {call.name!r}. Available tools: {names}.")
-        return tool.function(**call.parse_arguments())
+            return _error(call, f"There is no tool named {call.name!r}. Available tools: {names}.")
+        try:
+            return ToolMessage(tool_call_id=call.id, name=call.name, content=tool.run(call))
+        except InvalidCallError as error:
+            return _error(call, str(error))
+        except Exception as error:
+            return _error(call, f"{type(error).__name__}: {error}")
 
 
-def _text_parameter(name: str, description: str) -> dict[str, JsonValue]:
-    return {
-        "type": "object",
-        "properties": {name: {"type": "string", "description": description}},
-        "required": [name],
-        "additionalProperties": False,
-    }
+def _error(call: ToolCall, text: str) -> ToolMessage:
+    return ToolMessage(tool_call_id=call.id, name=call.name, content=text, is_error=True)
 
 
 def get_time_tool(now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Tool:
     """Create the tool that tells the time. Tests can pass a fixed clock."""
 
-    def get_time(timezone: str) -> str:
+    @tool
+    def get_time(
+        timezone: Annotated[str, "IANA name, for example Europe/Paris"],
+    ) -> str:
+        """Get the current date and time in a timezone."""
         try:
             zone = ZoneInfo(timezone)
         except (ZoneInfoNotFoundError, ValueError, OSError) as error:
@@ -78,12 +240,7 @@ def get_time_tool(now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> To
             ) from error
         return now().astimezone(zone).isoformat(timespec="seconds")
 
-    return Tool(
-        name="get_time",
-        description="Get the current date and time in a timezone.",
-        parameters=_text_parameter("timezone", "IANA name, for example Europe/Paris"),
-        function=get_time,
-    )
+    return get_time
 
 
 def read_note_tool(folder: Path) -> Tool:
@@ -93,7 +250,11 @@ def read_note_tool(folder: Path) -> Tool:
     def is_note(path: Path) -> bool:
         return path.resolve().is_relative_to(root) and path.is_file()
 
-    def read_note(name: str) -> str:
+    @tool
+    def read_note(
+        name: Annotated[str, "File name of the note, for example groceries.md"],
+    ) -> str:
+        """Read the full text of one note."""
         path = root / name
         if not path.resolve().is_relative_to(root):
             raise PermissionError("Notes can only be read from the notes folder.")
@@ -103,9 +264,4 @@ def read_note_tool(folder: Path) -> Tool:
             raise FileNotFoundError(f"There is no note named {name!r}. Existing notes: {names}.")
         return path.read_text(encoding="utf-8")
 
-    return Tool(
-        name="read_note",
-        description="Read the full text of one note.",
-        parameters=_text_parameter("name", "File name of the note, for example groceries.md"),
-        function=read_note,
-    )
+    return read_note
