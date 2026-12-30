@@ -164,8 +164,8 @@ def _details(memory: Memory, today: date) -> str:
         parts.append("always")
     if memory.replaced_by:
         parts.append(f"replaced by {memory.replaced_by}")
-    elif memory.has_ended(today):
-        parts.append("ended")
+    elif memory.stopped:
+        parts.append("no longer true")
     elif memory.until:
         parts.append(f"until {_day(memory.until)}")
     elif memory.check_on:

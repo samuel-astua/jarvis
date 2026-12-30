@@ -200,8 +200,9 @@ ollama pull embeddinggemma-2:270m-q8_0-text
 | `/always 3` | Sends it to the model in every chat. `/always 3 off` stops this |
 | `/undo` | Takes back what was saved last by itself |
 
-If something may no longer be true, the agent asks you at the start of a chat. Until you answer, it does
-not use it. Passwords, PINs and card numbers are never saved, and neither is anything from a chat that
+A memory with a date, such as "I'm in a cast until 10 February", is kept after that date, and the agent
+knows that it is over. If something it noticed has no date, the agent asks you after some time if it is
+still true. Until you answer, it does not use it. Passwords, PINs and card numbers are never saved, and neither is anything from a chat that
 read untrusted text, unless you ask.
 
 Memories are in `agents/harness/logs/memory/`, or in Postgres with your chats, for each user.

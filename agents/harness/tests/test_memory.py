@@ -199,16 +199,18 @@ def test_a_date_in_the_text_is_found(text: str, expected: date | None) -> None:
     assert find_last_date(text, TODAY) == expected
 
 
-def test_a_memory_ends_after_its_last_day() -> None:
+def test_a_memory_is_still_used_after_its_last_day() -> None:
     clock = Clock()
     book = make_book(clock=clock)
     book.remember("I'm in a cast until 10 February")
 
     clock.today = date(2027, 2, 10)
-    assert "cast" in book.recall("weekend", 1000).text
+    assert "true until 2027-02-10" in book.recall("weekend", 1000).text
+    assert "was true" not in book.recall("weekend", 1000).text
     clock.today = date(2027, 2, 11)
-    assert book.recall("weekend", 1000).text == ""
-    assert len(book.read().items) == 1
+    assert "cast" in book.recall("weekend", 1000).text
+    assert "was true until 2027-02-10" in book.recall("weekend", 1000).text
+    assert not book.to_check()
 
 
 def test_a_noticed_memory_is_not_used_until_the_user_says_it_is_still_true() -> None:
@@ -230,22 +232,48 @@ def test_a_noticed_memory_is_not_used_until_the_user_says_it_is_still_true() -> 
     clock.today = date(2027, 6, 1)
     assert book.active()
     clock.today = date(2027, 6, 2)
-    assert not book.active()
+    assert book.active()
     assert not book.to_check()
 
 
-def test_the_user_is_asked_after_a_date_in_the_text() -> None:
+def test_what_the_user_says_is_over_is_not_used_but_stays_in_the_history() -> None:
     clock = Clock()
     book = make_book(clock=clock)
-    book.notice(["We move to Lisbon in March"], "move", "chat", 14)
+    book.notice(["We are looking for a flat"], "flat", "chat", 14)
+    clock.today += timedelta(days=14)
 
-    clock.today = date(2027, 3, 31)
-    assert book.active()
-    clock.today = date(2027, 4, 1)
-    assert book.to_check()
     book.no_longer_true(1)
+
     assert not book.to_check()
     assert not book.active()
+    assert len(book.read().items) == 1
+    book.correct(1, "We found a flat")
+    assert book.active()
+
+
+@pytest.mark.parametrize("text", ["We move to Lisbon in March", "I'm in a cast until 10 February"])
+def test_a_memory_with_a_date_is_kept_without_a_question(text: str) -> None:
+    clock = Clock()
+    book = make_book(clock=clock)
+    book.notice([text], "move", "chat", 14)
+
+    clock.today += timedelta(days=4000)
+
+    assert book.active()
+    assert not book.to_check()
+
+
+def test_the_model_is_told_when_a_date_has_passed() -> None:
+    clock = Clock()
+    book = make_book(clock=clock)
+    book.remember("We move to Lisbon in March")
+
+    clock.today = date(2027, 3, 31)
+    assert "passed" not in book.recall("move", 1000).text
+    clock.today = date(2027, 4, 1)
+    assert "2027-03-31 has passed" in book.recall("move", 1000).text
+    book.correct(1, "We live in Lisbon")
+    assert "passed" not in book.recall("move", 1000).text
 
 
 def test_what_the_user_asked_for_has_no_end_without_a_date() -> None:
@@ -382,7 +410,7 @@ def test_commands(owner: Approvals, monkeypatch: pytest.MonkeyPatch) -> None:
     listed = run("/memories")
     assert "Without a topic\n    1  I'm in a cast" in listed
     assert "Move to Lisbon\n    2  We move" in listed
-    assert "noticed, I ask again on 2027-04-01" in listed
+    assert "2027-" not in listed.split("We move")[1]
     assert "In every chat" in run("/always 1")
     assert "always" in run("/memories")
     assert "Only when it fits" in run("/always 1 off")
@@ -400,14 +428,16 @@ def test_commands(owner: Approvals, monkeypatch: pytest.MonkeyPatch) -> None:
     assert run_command("/memories", owner) == "Memory is off."
 
 
-def test_ended_memories_are_only_in_the_full_list(owner: Approvals) -> None:
+def test_memories_that_are_no_longer_true_are_only_in_the_full_list(owner: Approvals) -> None:
     clock = Clock()
     book = make_book(clock=clock)
     book.remember("I'm in a cast until 10 February")
     clock.today = date(2027, 3, 1)
+    assert "until 2027-02-10" in str(run_command("/memories", owner, memory=book))
+    book.no_longer_true(1)
 
     assert "1 older ones: /memories all" in str(run_command("/memories", owner, memory=book))
-    assert "ended" in str(run_command("/memories all", owner, memory=book))
+    assert "no longer true" in str(run_command("/memories all", owner, memory=book))
 
 
 def test_the_model_gets_memories_next_to_the_request_and_no_event_has_their_text() -> None:

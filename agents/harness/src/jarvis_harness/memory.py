@@ -48,7 +48,9 @@ class Memory(Record):
     topic: str = ""
     chat_id: str = ""
     always: bool = False  # The model gets it in every chat.
-    until: date | None = None  # The last day on which it is true.
+    until: date | None = None  # The end that the user said. It is still used afterwards.
+    event: date | None = None  # Another date in the text, such as the day of an exam.
+    stopped: bool = False  # The user said that it is no longer true.
     check_on: date | None = None  # Then the user is asked if it is still true.
     check_days: int = 0
     replaced_by: int | None = None
@@ -61,16 +63,15 @@ class Memory(Record):
         """When the user said it, in local time."""
         return self.created.astimezone().date()
 
-    def has_ended(self, today: date) -> bool:
-        return self.until is not None and self.until < today
+    @property
+    def is_old(self) -> bool:
+        return self.stopped or self.replaced_by is not None
 
     def needs_check(self, today: date) -> bool:
-        is_old = self.replaced_by is not None or self.has_ended(today)
-        return not is_old and self.check_on is not None and self.check_on <= today
+        return not self.is_old and self.check_on is not None and self.check_on <= today
 
     def is_active(self, today: date) -> bool:
-        is_old = self.replaced_by is not None or self.has_ended(today)
-        return not is_old and not self.needs_check(today)
+        return not self.is_old and not self.needs_check(today)
 
 
 class ChatState(BaseModel):
@@ -207,7 +208,7 @@ class MemoryBook:
         return self._save([text], asked=True, chat_id=chat_id)[0]
 
     def notice(self, texts: Sequence[str], topic: str, chat_id: str, days: int) -> list[Memory]:
-        """Save what the agent chose. Without a date, the user is asked again after some days."""
+        """Save what the agent chose. Without a date in it, the user is asked again later."""
         saved = self._save(texts, asked=False, topic=topic, chat_id=chat_id, days=days)
         with self.change() as memories:
             self._last_change(memories).saved += [m.id for m in saved]
@@ -244,18 +245,15 @@ class MemoryBook:
                     topic=topic,
                     chat_id=chat_id,
                     until=find_end(text, self.today),
+                    event=find_last_date(text, self.today),
                 )
-                if not asked and memory.until is None:
-                    memory = memory.model_copy(update=self._next_check(text, days))
+                if not asked and memory.event is None:
+                    ask = self.today + timedelta(days=days)
+                    memory = memory.model_copy(update={"check_on": ask, "check_days": days})
                 memories.items[memory.id] = memory
                 memories.next_id += 1
                 saved.append(memory)
         return saved
-
-    def _next_check(self, text: str, days: int) -> dict[str, object]:
-        event = find_last_date(text, self.today)
-        ask = event + timedelta(days=1) if event else self.today + timedelta(days=days)
-        return {"check_on": ask, "check_days": days}
 
     def forget(self, id_: int) -> Memory:
         """Delete a memory, also the ones that it replaced. Nothing of them stays."""
@@ -272,6 +270,8 @@ class MemoryBook:
                     "asked": True,  # These are now the words that the user chose.
                     "text": text,
                     "until": find_end(text, self.today),
+                    "event": find_last_date(text, self.today),
+                    "stopped": False,
                     "check_on": None,
                     "compared": False,
                     "vector": "",
@@ -323,18 +323,17 @@ class MemoryBook:
 
     def no_longer_true(self, id_: int) -> None:
         with self.change() as memories:
-            yesterday = self.today - timedelta(days=1)
             memory = _find(memories, id_)
-            memories.items[id_] = memory.model_copy(update={"until": yesterday, "check_on": None})
+            memories.items[id_] = memory.model_copy(update={"stopped": True})
 
     def recall(self, query: str, most_bytes: int) -> Recalled:
         """Return the memories for a request: all if they fit, otherwise the best ones."""
-        active = self.active()
+        active, today = self.active(), self.today
         if not active:
             return Recalled()
         notice = ""
         room = most_bytes - len(self._title.encode())
-        if sum(map(_line_size, active)) > room:
+        if sum(_line_size(m, today) for m in active) > room:
             try:
                 ranked = self.most_similar(query, active)
             except ModelError:
@@ -342,13 +341,13 @@ class MemoryBook:
                 notice = USED_KEYWORDS
             chosen: list[Memory] = []
             for memory, _ in sorted(ranked, key=lambda pair: not pair[0].always):
-                if _line_size(memory) <= room:
-                    room -= _line_size(memory)
+                if _line_size(memory, today) <= room:
+                    room -= _line_size(memory, today)
                     chosen.append(memory)
             active = sorted(chosen, key=lambda memory: memory.id)
         if not active:
             return Recalled(notice=notice)
-        text = "\n".join([self._title, *map(_line, active)])
+        text = "\n".join([self._title, *(_line(m, today) for m in active)])
         return Recalled(ids=tuple(m.id for m in active), text=text, notice=notice)
 
     def most_similar(self, text: str, among: Sequence[Memory]) -> list[tuple[Memory, float]]:
@@ -406,18 +405,22 @@ def _by_keywords(query: str, memories: Sequence[Memory]) -> list[tuple[Memory, f
     return sorted(pairs, key=lambda pair: pair[1], reverse=True)
 
 
-def _line(memory: Memory) -> str:
+def _line(memory: Memory, today: date) -> str:
     parts = [memory.day.isoformat()]
     if memory.topic:
         parts.append(f"about {memory.topic}")
     if memory.until:
-        parts.append(f"true until {memory.until.isoformat()}")
+        # Small models are bad at comparing dates, so code does it for them.
+        is_over = memory.until < today
+        parts.append(f"{'was true' if is_over else 'true'} until {memory.until.isoformat()}")
+    elif memory.event and memory.event < today:
+        parts.append(f"{memory.event.isoformat()} has passed")
     return f"- {memory.text} ({', '.join(parts)})"
 
 
-def _line_size(memory: Memory) -> int:
+def _line_size(memory: Memory, today: date) -> int:
     # As it is sent, where quotes and line breaks need more space.
-    return len(json.dumps(_line(memory), ensure_ascii=False).encode())
+    return len(json.dumps(_line(memory, today), ensure_ascii=False).encode())
 
 
 def _find(memories: Memories, id_: int) -> Memory:

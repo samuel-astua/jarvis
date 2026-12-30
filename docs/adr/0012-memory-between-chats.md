@@ -17,7 +17,8 @@ Something is saved in two cases only:
 How it works:
 
 - Code chooses the sentences that can be facts. The model answers small questions about them with one word. The words of the user are saved unchanged.
-- A date in the text sets when a memory ends or is checked. Without a date, the agent asks "Is this still true?" after two weeks to six months, and waits twice as long after each "yes". Until the user answers, the model does not get the memory. What the user asked to remember is only checked if it has a date.
+- A memory with a date is kept and used after the date too. Code tells the model when the date has passed, because small models are bad at comparing dates.
+- If a noticed memory has no date, the agent asks "Is this still true?" after two weeks to six months, and waits twice as long after each "yes". Until the user answers, the model does not get the memory. What the user asked to remember is never checked.
 - All memories go to the model, next to the request, if they fit in a tenth of the context. Otherwise an embedding model chooses the best ones, or keywords if that model is not available.
 - A new memory can replace an older one, which stays in the history.
 - Passwords, PINs and card numbers are refused. From a chat that read untrusted text, only what the user asks for is saved.
