@@ -1,0 +1,25 @@
+# Copy this file to tool-gateway.yaml and change it. Rules work at once; a new server needs a restart.
+listen: 127.0.0.1:8700
+state: state # Folder for keys, accepted tools, approvals and the log. Never share it.
+catalog: catalog.yaml
+
+# Which servers of the catalog are on. Paths start in the folder of this file.
+servers:
+  time:
+    timeout_seconds: 10
+  notes:
+    arguments: [-folder, notes]
+    timeout_seconds: 10
+  # A server from its own repository needs its address, and often a file with its key:
+  # weather:
+  #   url: https://weather.example.com/mcp
+  #   key_file: weather.key
+
+agents:
+  # The name of a tool is the name of its server, an underscore and its own name.
+  # Each one is allow, ask or block. Without a rule, it is blocked.
+  jarvis:
+    time_get_time: allow
+    notes_read_note: allow
+    notes_create_note: allow
+    notes_delete_note: ask
