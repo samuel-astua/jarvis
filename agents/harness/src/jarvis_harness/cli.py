@@ -29,7 +29,7 @@ from jarvis_harness.prompt import TerminalPrompt
 from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS, ToolsUnavailableError
 
 DATABASE_VARIABLE = "JARVIS_DATABASE_URL"
-DEFAULT_KEYS = Path("../tool-gateway/state/keys")
+DEFAULT_KEYS = Path("../../services/tool-gateway/state/keys")
 
 
 def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:

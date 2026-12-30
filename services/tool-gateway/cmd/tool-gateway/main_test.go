@@ -10,7 +10,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/samuel-astua/jarvis/tool-gateway/internal/state"
+	"github.com/samuel-astua/jarvis/services/tool-gateway/internal/state"
 )
 
 // command runs one command as the owner would, with an answer to its question.

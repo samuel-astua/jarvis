@@ -26,9 +26,12 @@ make build   # build the Go programs
 
 | Folder | What it is |
 |---|---|
-| [`harness/`](harness/) | `jarvis-agentic-harness`: the agent and its evals, in Python |
-| [`tool-gateway/`](tool-gateway/) | The gateway for tools, its basic tools and the catalog, in Go |
+| [`agents/harness/`](agents/harness/) | `jarvis-agentic-harness`: the agent and its evals, in Python |
+| [`services/tool-gateway/`](services/tool-gateway/) | The gateway for tools, its basic tools and the catalog, in Go |
 | [`docs/adr/`](docs/adr/) | The main decisions and their reasons |
+
+`agents/` has agents, and `services/` has programs that run in the background. `apps/`, for what you
+open yourself, and `infra/` will follow when they have content.
 
 ## Run the agent
 
@@ -45,7 +48,7 @@ OLLAMA_CONTEXT_LENGTH=16384 ollama serve
 
 ```bash
 make build
-cd tool-gateway
+cd services/tool-gateway
 cp example.yaml tool-gateway.yaml   # your servers, and the rules of each agent
 ./bin/tool-gateway key jarvis       # a key for the agent
 ./bin/tool-gateway serve
@@ -54,20 +57,20 @@ cp example.yaml tool-gateway.yaml   # your servers, and the rules of each agent
 New tools are blocked until you accept them. In another terminal, look at each one and accept it:
 
 ```bash
-cd tool-gateway
+cd services/tool-gateway
 ./bin/tool-gateway accept time_get_time notes_read_note notes_create_note notes_delete_note
 ```
 
 **3. The agent.**
 
 ```bash
-cd harness
+cd agents/harness
 uv run agent "What time is it in Tokyo?"          # one question
 uv run agent                                      # a chat
 uv run agent --steps "What is in groceries.md?"   # also show each message and tool call
 ```
 
-The notes are in `tool-gateway/notes/`.
+The notes are in `services/tool-gateway/notes/`.
 
 ### Approve a call
 
@@ -101,14 +104,15 @@ stopped with `uv run agent --resume last`.
 - **A tool that changes** is blocked until you accept it again.
 - **Untrusted text:** after a chat reads something that others can write, such as a web page, every
   tool that changes or sends something needs your approval in that chat.
-- **The log** of all calls, with their arguments, is `tool-gateway/state/calls.jsonl`. Git ignores it.
+- **The log** of all calls, with their arguments, is `services/tool-gateway/state/calls.jsonl`.
+  Git ignores it.
 
 ### Add a tool server
 
 Only the basic servers, time and notes, are part of this repository. Every other MCP server lives in
 its own repository and runs on its own. The gateway reaches it over HTTPS:
 
-1. Add it to [`catalog.yaml`](tool-gateway/catalog.yaml) with its description and repository.
+1. Add it to [`catalog.yaml`](services/tool-gateway/catalog.yaml) with its description and repository.
 2. Add its `url`, and a `key_file` if it needs one, under `servers` in `tool-gateway.yaml`.
 3. Add rules for its tools, restart the gateway and accept the tools.
 
@@ -120,7 +124,7 @@ transport that only uses SSE is not supported.
 Each tool has a time limit of 30 seconds, which `--tool-timeout` changes. A run has no limit unless
 you set one with `--max-seconds` or `--max-tokens`.
 
-Each chat is saved in `harness/logs/`, one JSON object per line. The files contain full
+Each chat is saved in `agents/harness/logs/`, one JSON object per line. The files contain full
 conversations. Git ignores the folder. A saved chat can be continued, even after a crash:
 
 ```bash
@@ -150,12 +154,12 @@ Chats saved in files do not move to Postgres. Use `unset JARVIS_DATABASE_URL` to
 Evals are tasks with a known correct result, written in YAML or JSON. This prints a score:
 
 ```bash
-cd harness
-make -C .. build
+cd agents/harness
+make -C ../.. build
 uv run evals run evals/basic.yaml
 ```
 
-See [how to write and compare evals](harness/evals/README.md).
+See [how to write and compare evals](agents/harness/evals/README.md).
 
 ## License
 

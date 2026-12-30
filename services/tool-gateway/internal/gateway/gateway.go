@@ -20,9 +20,9 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/samuel-astua/jarvis/tool-gateway/internal/requests"
-	"github.com/samuel-astua/jarvis/tool-gateway/internal/settings"
-	"github.com/samuel-astua/jarvis/tool-gateway/internal/state"
+	"github.com/samuel-astua/jarvis/services/tool-gateway/internal/requests"
+	"github.com/samuel-astua/jarvis/services/tool-gateway/internal/settings"
+	"github.com/samuel-astua/jarvis/services/tool-gateway/internal/state"
 )
 
 // Extra values in the `_meta` part of MCP messages.

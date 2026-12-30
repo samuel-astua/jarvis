@@ -19,7 +19,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/samuel-astua/jarvis/tool-gateway/internal/state"
+	"github.com/samuel-astua/jarvis/services/tool-gateway/internal/state"
 )
 
 // The tests need real tool servers in their own process. With these arguments, the test program acts

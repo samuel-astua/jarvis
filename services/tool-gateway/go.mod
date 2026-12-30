@@ -1,4 +1,4 @@
-module github.com/samuel-astua/jarvis/tool-gateway
+module github.com/samuel-astua/jarvis/services/tool-gateway
 
 go 1.27.4
 

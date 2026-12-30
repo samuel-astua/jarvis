@@ -16,9 +16,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/samuel-astua/jarvis/tool-gateway/internal/gateway"
-	"github.com/samuel-astua/jarvis/tool-gateway/internal/settings"
-	"github.com/samuel-astua/jarvis/tool-gateway/internal/state"
+	"github.com/samuel-astua/jarvis/services/tool-gateway/internal/gateway"
+	"github.com/samuel-astua/jarvis/services/tool-gateway/internal/settings"
+	"github.com/samuel-astua/jarvis/services/tool-gateway/internal/state"
 )
 
 // client sends requests to the running gateway with the key of an agent or the owner.

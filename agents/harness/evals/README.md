@@ -6,10 +6,10 @@ fake model.
 
 ## Run
 
-Start Ollama as described in the [main README](../../README.md), then, in `harness/`:
+Start Ollama as described in the [main README](../../../README.md), then, in `agents/harness/`:
 
 ```bash
-make -C .. build                                          # the tool gateway
+make -C ../.. build                                       # the tool gateway
 uv run evals run evals/basic.yaml                         # every case, 3 runs each
 uv run evals run evals/basic.yaml --case time_tokyo --runs 1
 uv run evals run evals/basic.yaml --tag safety --label "new prompt"
@@ -29,8 +29,8 @@ Results are saved in `eval-results/`, which Git ignores.
 ## Write an eval
 
 A suite is a YAML or JSON file. Its time and notes are made up, so correct answers never change.
-Each run starts its own [tool gateway](../../docs/adr/0010-tool-gateway.md) with the rules of
-[`example.yaml`](../../tool-gateway/example.yaml), and never touches your notes.
+Each run starts its own [tool gateway](../../../docs/adr/0010-tool-gateway.md) with the rules of
+[`example.yaml`](../../../services/tool-gateway/example.yaml), and never touches your notes.
 
 ```yaml
 name: example

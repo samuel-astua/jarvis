@@ -11,11 +11,11 @@ dist/
 notes/
 logs/
 eval-results/
-/tool-gateway/tool-gateway.yaml
-/tool-gateway/state/
+**/tool-gateway/tool-gateway.yaml
+**/tool-gateway/state/
 
 # Built programs
-/tool-gateway/bin/
+**/tool-gateway/bin/
 
 # Computers and editors
 .DS_Store

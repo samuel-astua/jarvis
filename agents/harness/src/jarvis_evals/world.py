@@ -14,7 +14,7 @@ import yaml
 from jarvis_evals.suite import SuiteError
 from jarvis_harness.gateway import AGENT, Approvals
 
-GATEWAY = Path(__file__).parents[3] / "tool-gateway"
+GATEWAY = Path(__file__).parents[4] / "services" / "tool-gateway"
 PROGRAM = GATEWAY / "bin" / "tool-gateway"
 
 

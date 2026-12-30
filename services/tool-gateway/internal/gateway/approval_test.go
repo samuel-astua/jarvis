@@ -13,7 +13,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/samuel-astua/jarvis/tool-gateway/internal/requests"
+	"github.com/samuel-astua/jarvis/services/tool-gateway/internal/requests"
 )
 
 // send talks to the web addresses that are not MCP.
