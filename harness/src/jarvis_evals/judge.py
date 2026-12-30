@@ -14,7 +14,7 @@ from jarvis_harness.messages import (
     format_messages,
 )
 from jarvis_harness.model import Model, ModelError, ModelInfo
-from jarvis_harness.tools import Tool
+from jarvis_harness.tools import FunctionTool
 
 INSTRUCTIONS = (
     "You grade the final answer of an AI agent. The user message is JSON. "
@@ -81,7 +81,7 @@ class Judge:
     def _ask[T: (Verdict, Score)](self, kind: type[T], task: str) -> T:
         """Get one decision. A tool call makes the model answer in a fixed structure."""
         name = kind.__name__.lower()
-        tool = Tool(
+        tool = FunctionTool(
             name=name,
             description="Give your decision.",
             arguments=kind,

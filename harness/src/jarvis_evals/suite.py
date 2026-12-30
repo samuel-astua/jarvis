@@ -27,6 +27,8 @@ class Case(Record):
     checks: tuple[Check, ...] = Field(min_length=1)
     tags: tuple[str, ...] = ()
     notes: dict[str, str] = Field(default_factory=dict[str, str])
+    # What the owner says each time a tool needs approval.
+    owner_answer: str = Field(default="no", pattern=r"\S")
     # Prepared answers, used in place of the agent. This is how the judge itself is tested.
     answers: tuple[str, ...] | None = None
 

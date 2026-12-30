@@ -44,10 +44,12 @@ type Tools map[string]Tool
 type Folder struct{ path string }
 
 const (
-	foundFile    = "found.json"    // The tools that the servers offer. Written by the gateway.
-	acceptedFile = "accepted.json" // The tools that the owner accepted. Written by commands.
-	keysFile     = "keys.json"     // The hash of each agent's key. Written by commands.
-	logFile      = "calls.jsonl"
+	foundFile     = "found.json"     // The tools that the servers offer. Written by the gateway.
+	acceptedFile  = "accepted.json"  // The tools that the owner accepted. Written by commands.
+	keysFile      = "keys.json"      // The hash of each agent's key. Written by commands.
+	untrustedFile = "untrusted.json" // The chats that read untrusted text. Written by the gateway.
+	logFile       = "calls.jsonl"
+	keysFolder    = "keys"
 )
 
 // Open prepares the folder.
@@ -97,17 +99,30 @@ func (f *Folder) Accept(name string, tool Tool) error {
 	})
 }
 
-// NewKey gives an agent a new key. An older key of the agent stops working.
-func (f *Folder) NewKey(agent string) (string, error) {
+// NewKey makes a new key for an agent or the owner and saves it in a file. An older one stops working.
+func (f *Folder) NewKey(name string) (path string, err error) {
+	path = f.KeyPath(name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
 	key := rand.Text() + rand.Text()
-	return key, change(f, keysFile, func(keys map[string]string) error {
-		keys[agent] = hashKey(key)
-		return nil
+	return path, change(f, keysFile, func(keys map[string]string) error {
+		keys[name] = hashKey(key)
+		return f.replace(filepath.Join(keysFolder, name+".key"), []byte(key+"\n"))
 	})
 }
 
-// Agent returns the name of the agent that owns a key.
-func (f *Folder) Agent(key string) (string, bool) {
+// KeyPath returns where the key of an agent or the owner is.
+func (f *Folder) KeyPath(name string) string { return f.file(filepath.Join(keysFolder, name+".key")) }
+
+// HasKey says whether an agent or the owner has a key.
+func (f *Folder) HasKey(name string) (bool, error) {
+	keys, err := read[map[string]string](f, keysFile)
+	return keys[name] != "", err
+}
+
+// KeyName returns whose key it is: the name of an agent, or the owner.
+func (f *Folder) KeyName(key string) (string, bool) {
 	keys, err := read[map[string]string](f, keysFile)
 	if err != nil {
 		return "", false
@@ -127,15 +142,36 @@ func hashKey(key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// MarkUntrusted remembers that a chat may have read text that somebody else wrote.
+func (f *Folder) MarkUntrusted(agent, chat string) error {
+	if marked, err := f.IsUntrusted(agent, chat); err != nil || marked {
+		return err
+	}
+	return change(f, untrustedFile, func(chats map[string]time.Time) error {
+		chats[agent+"/"+chat] = time.Now().UTC()
+		return nil
+	})
+}
+
+// IsUntrusted says whether MarkUntrusted was used for a chat.
+func (f *Folder) IsUntrusted(agent, chat string) (bool, error) {
+	chats, err := read[map[string]time.Time](f, untrustedFile)
+	_, marked := chats[agent+"/"+chat]
+	return marked, err
+}
+
 // Entry is one line of the log.
 type Entry struct {
 	Time         time.Time       `json:"time"`
-	Call         string          `json:"call"` // The same for the decision and the result.
+	Call         string          `json:"call"` // The same for all the lines about one call.
 	Agent        string          `json:"agent"`
+	Chat         string          `json:"chat,omitempty"`
 	Tool         string          `json:"tool"`
-	Event        string          `json:"event"` // decision or result
+	Event        string          `json:"event"` // decision, answer or result
 	Arguments    json.RawMessage `json:"arguments,omitempty"`
-	Allowed      *bool           `json:"allowed,omitempty"`
+	Decision     string          `json:"decision,omitempty"` // allow, ask or block
+	Answer       string          `json:"answer,omitempty"`   // What the owner said.
+	Via          string          `json:"via,omitempty"`      // Where the owner said it.
 	Failed       *bool           `json:"failed,omitempty"`
 	Detail       string          `json:"detail,omitempty"`
 	Milliseconds int64           `json:"milliseconds,omitempty"`
@@ -202,7 +238,12 @@ func change[M ~map[K]V, K comparable, V any](f *Folder, name string, edit func(M
 	if err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(f.path, name+".*.tmp") // Only the owner can read it.
+	return f.replace(name, content)
+}
+
+// replace writes a file in one step.
+func (f *Folder) replace(name string, content []byte) error {
+	file, err := os.CreateTemp(f.path, filepath.Base(name)+".*.tmp") // Only the owner can read it.
 	if err != nil {
 		return err
 	}

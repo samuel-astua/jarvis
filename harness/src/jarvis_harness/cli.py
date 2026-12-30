@@ -20,13 +20,16 @@ from jarvis_harness.agent import (
 from jarvis_harness.context import Context
 from jarvis_harness.default_agent import create_agent
 from jarvis_harness.events import EventStore, FileStore, StoreError
+from jarvis_harness.gateway import DEFAULT_URL, Approvals, ToolGateway
 from jarvis_harness.history import ChatSummary, summarize
 from jarvis_harness.messages import ToolCall, format_messages
 from jarvis_harness.model import ChatCompletionsModel, Model, ModelInfo
 from jarvis_harness.postgres import PostgresStore
-from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS
+from jarvis_harness.prompt import TerminalPrompt
+from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS, ToolsUnavailableError
 
 DATABASE_VARIABLE = "JARVIS_DATABASE_URL"
+DEFAULT_KEYS = Path("../tool-gateway/state/keys")
 
 
 def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
@@ -41,7 +44,16 @@ def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
     parser.add_argument(
         "--url", default="http://127.0.0.1:11434/v1", help="model server, default: %(default)s"
     )
-    parser.add_argument("--notes", type=Path, default=Path("notes"), help="folder with notes")
+    parser.add_argument(
+        "--gateway", default=DEFAULT_URL, metavar="URL", help="tool gateway, default: %(default)s"
+    )
+    parser.add_argument(
+        "--keys",
+        type=Path,
+        default=DEFAULT_KEYS,
+        metavar="FOLDER",
+        help="folder with the keys for the tool gateway, default: %(default)s",
+    )
     parser.add_argument("--logs", type=Path, default=Path("logs"), help="folder for the chats")
     parser.add_argument("--list", action="store_true", help="list the saved chats")
     parser.add_argument(
@@ -71,7 +83,7 @@ def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
     try:
         with _open_store(options.logs) as store:
             return _run(options, store, model)
-    except (StoreError, UnknownOutcomeError) as error:
+    except (StoreError, UnknownOutcomeError, ToolsUnavailableError) as error:
         print(error, file=sys.stderr)
         return 2
 
@@ -88,7 +100,8 @@ def _run(options: argparse.Namespace, store: EventStore, model: Model | None) ->
     agent = create_agent(
         model or ChatCompletionsModel(ModelInfo(name=options.model, base_url=options.url)),
         store,
-        notes=options.notes,
+        tools=ToolGateway(options.gateway, options.keys),
+        owner=TerminalPrompt(Approvals(options.gateway, options.keys)),
         tool_timeout_seconds=options.tool_timeout,
         limits=RunLimits(seconds=options.max_seconds, tokens=options.max_tokens),
     )
@@ -171,6 +184,8 @@ def _show(response: AgentResponse, *, show_steps: bool) -> None:
     if response.stop_reason is StopReason.ANSWERED:
         if not show_steps:
             print(response.text)
+        if response.notice:
+            print(response.notice, file=sys.stderr)
         return
     if response.text:
         print(response.text)

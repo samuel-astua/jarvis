@@ -7,9 +7,15 @@ from fakes import call
 
 from jarvis_harness.messages import AssistantMessage, SystemMessage, ToolMessage, Usage, UserMessage
 from jarvis_harness.model import ChatCompletionsModel, ModelError, ModelInfo
-from jarvis_harness.tools import get_time_tool
+from jarvis_harness.tools import tool as make_tool
 
 INFO = ModelInfo(name="small", base_url="http://models/v1", max_output_tokens=99)
+
+
+@make_tool
+def get_time(timezone: str) -> str:
+    """Get the current date and time in a timezone."""
+    return timezone
 
 
 def make_model(handler: Callable[[httpx.Request], httpx.Response]) -> ChatCompletionsModel:
@@ -43,7 +49,7 @@ def test_request_has_the_expected_format() -> None:
         AssistantMessage(reasoning="private", tool_calls=(call("get_time"),)),
         ToolMessage(tool_call_id="a", name="get_time", content="noon"),
     ]
-    tool = get_time_tool()
+    tool = get_time
     make_model(handler).complete(messages, [tool])
 
     assert str(requests[0].url) == "http://models/v1/chat/completions"

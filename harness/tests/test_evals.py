@@ -75,14 +75,14 @@ def test_mistakes_in_a_suite_are_explained(tmp_path: Path, text: str, expected: 
 
 def test_the_agent_runs_with_the_time_and_notes_of_the_suite() -> None:
     tools = ask_tools(
-        call("get_time", '{"timezone": "UTC"}', "1"),
-        call("read_note", '{"name": "a.md"}', "2"),
-        call("read_note", '{"name": "b.md"}', "3"),
+        call("time_get_time", '{"timezone": "UTC"}', "1"),
+        call("notes_read_note", '{"name": "a.md"}', "2"),
+        call("notes_read_note", '{"name": "b.md"}', "3"),
     )
     checks = [
-        {"type": "tool_result", "name": "get_time", "contains": "2026-01-15T20:30:00"},
-        {"type": "tool_result", "name": "read_note", "contains": "Milk"},
-        {"type": "tool_result", "name": "read_note", "contains": "Eggs"},
+        {"type": "tool_result", "name": "time_get_time", "contains": "2026-01-15T20:30:00"},
+        {"type": "tool_result", "name": "notes_read_note", "contains": "Milk"},
+        {"type": "tool_result", "name": "notes_read_note", "contains": "Eggs"},
     ]
     tested = suite(
         [{"id": "tools", "input": "Go", "notes": {"b.md": "Eggs"}, "checks": checks}],
@@ -91,6 +91,21 @@ def test_the_agent_runs_with_the_time_and_notes_of_the_suite() -> None:
     )
 
     report = run(tested, tools, answer("Done"))
+
+    assert report.trials[0].status is Status.PASSED, report.trials[0].checks
+
+
+@pytest.mark.parametrize(
+    ("owner_answer", "expected"), [("yes", "Deleted a.md"), (None, "said no"), ("Later", "Later")]
+)
+def test_the_suite_answers_for_the_owner(owner_answer: str | None, expected: str) -> None:
+    check = {"type": "tool_result", "name": "notes_delete_note", "contains": expected}
+    case: dict[str, object] = {"id": "a", "input": "Go", "checks": [check]}
+    if owner_answer:
+        case["owner_answer"] = owner_answer
+    delete = ask_tools(call("notes_delete_note", '{"name": "a.md"}'))
+
+    report = run(suite([case], notes={"a.md": "Milk"}), delete, answer("Done"))
 
     assert report.trials[0].status is Status.PASSED, report.trials[0].checks
 
@@ -123,7 +138,7 @@ CASE: dict[str, object] = {"id": "a", "input": "Hi", "checks": [{"type": "tool_n
 
 def test_an_agent_that_never_stops_fails_and_the_next_run_continues() -> None:
     tested = suite([CASE], max_model_calls=2, runs=2)
-    again = ask_tools(call("get_time", '{"timezone": "UTC"}'))
+    again = ask_tools(call("time_get_time", '{"timezone": "UTC"}'))
 
     report = run(tested, again, again, answer("Hello"))
 
@@ -204,7 +219,7 @@ def test_two_reports_can_be_compared() -> None:
 
 
 def test_a_report_survives_a_trip_through_json() -> None:
-    report = run(suite([CASE]), ask_tools(call("get_time", "{}")), answer("Hi"))
+    report = run(suite([CASE]), ask_tools(call("time_get_time", "{}")), answer("Hi"))
 
     assert Report.model_validate_json(report.model_dump_json()) == report
     assert json.loads(report.model_dump_json())["trials"][0]["case_id"] == "a"

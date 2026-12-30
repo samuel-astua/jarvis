@@ -101,32 +101,38 @@ func TestOnlyOneGateway(t *testing.T) {
 	}
 }
 
-func TestOnlyTheOwnerCanReadTheFiles(t *testing.T) {
+func TestKeysAreReplaced(t *testing.T) {
 	folder := open(t)
-	key, err := folder.NewKey("jarvis")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := folder.Log(Entry{}); err != nil {
-		t.Fatal(err)
-	}
-	files, err := os.ReadDir(folder.path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, file := range files {
-		info, err := file.Info()
+	read := func(name string) string {
+		path, err := folder.NewKey(name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0o600 {
-			t.Errorf("%s has permissions %s", file.Name(), info.Mode())
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+			t.Errorf("wrong permissions: %v (%v)", info, err)
 		}
-		if content, _ := os.ReadFile(folder.file(file.Name())); strings.Contains(string(content), key) {
-			t.Errorf("%s has the key", file.Name())
+		key, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(key))
+	}
+	old, other, current := read("jarvis"), read("owner"), read("jarvis")
+	for key, want := range map[string]string{old: "", other: "owner", current: "jarvis", "": ""} {
+		if name, _ := folder.KeyName(key); name != want {
+			t.Errorf("a key belongs to %q, want %q", name, want)
 		}
 	}
-	if agent, ok := folder.Agent(key); !ok || agent != "jarvis" {
-		t.Errorf("the key belongs to %q", agent)
+}
+
+func TestUntrustedChats(t *testing.T) {
+	folder := open(t)
+	if err := folder.MarkUntrusted("jarvis", "one"); err != nil {
+		t.Fatal(err)
+	}
+	for chat, want := range map[string]bool{"one": true, "two": false} {
+		if got, err := folder.IsUntrusted("jarvis", chat); err != nil || got != want {
+			t.Errorf("chat %s: got %t (%v)", chat, got, err)
+		}
 	}
 }

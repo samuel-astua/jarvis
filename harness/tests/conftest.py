@@ -1,9 +1,13 @@
-"""A temporary Postgres server for the tests. Set JARVIS_TEST_POSTGRES to use another one."""
+"""Real servers for the tests: a tool gateway and Postgres.
+
+Set JARVIS_TEST_POSTGRES to use another Postgres server.
+"""
 
 import os
 import shutil
 import subprocess
 from collections.abc import Generator
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -11,6 +15,8 @@ from uuid import uuid4
 import psycopg
 import pytest
 from psycopg.sql import SQL, Identifier
+
+from jarvis_evals.world import World, open_world
 
 
 def _programs() -> Path | None:
@@ -53,3 +59,10 @@ def postgres_url(postgres_server: str) -> str:
     with psycopg.connect(f"{postgres_server} dbname=postgres", autocommit=True) as connection:
         connection.execute(SQL("CREATE DATABASE {}").format(Identifier(name)))
     return f"{postgres_server} dbname={name}"
+
+
+@pytest.fixture
+def world() -> Generator[World]:
+    """Start a real tool gateway. The time is fixed and there is one note."""
+    with open_world(datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC), {"groceries.md": "Milk"}) as world:
+        yield world

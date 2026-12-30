@@ -27,6 +27,7 @@ class EventType(StrEnum):
     MODEL_RESPONDED = "model_responded"
     MODEL_FAILED = "model_failed"
     TOOL_STARTED = "tool_started"
+    APPROVAL_NEEDED = "approval_needed"
     TOOL_FINISHED = "tool_finished"
     RUN_FINISHED = "run_finished"
 

@@ -1,0 +1,23 @@
+# Every MCP server that the gateway may use. The settings choose which ones are on.
+#
+# Basic servers are part of this repository. They have a `program`, which the gateway starts itself.
+# All other servers live in their own repository and run on their own. They have a `repository`, and
+# the gateway reaches them over HTTPS (MCP "Streamable HTTP", which streams with SSE). Their address
+# is private, so it goes in the settings and not here.
+#
+# `trusted: true` means that nobody else can write what its tools return. After a chat reads from any
+# other server, every tool that can change or send something needs your approval in that chat.
+#
+# weather:
+#   description: Tells the weather.
+#   repository: https://github.com/someone/weather-mcp
+
+time:
+  description: Tells the time in any timezone.
+  program: time-server
+  trusted: true
+
+notes:
+  description: Reads, creates and deletes notes in one folder.
+  program: notes-server
+  trusted: true

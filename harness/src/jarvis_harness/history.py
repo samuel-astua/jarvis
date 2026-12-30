@@ -31,6 +31,8 @@ class RunState:
     finish_reason: str = ""
     reply_tokens: int = 0
     started_calls: set[str] = field(default_factory=set[str])
+    waiting_for_owner: set[str] = field(default_factory=set[str])
+    tools_problem: str = ""
     results: dict[str, ToolMessage] = field(default_factory=dict[str, ToolMessage])
 
 
@@ -74,14 +76,15 @@ class History:
         if run is None or run.run_id != event.run_id or event.seq != run.seq + 1:
             raise StoreError(f"The events of chat {self.context.id} are not in order.")
         run.seq = event.seq
-        # The time when the program was not running does not count.
-        if event.type is not EventType.RUN_RESUMED:
+        # The time when the program was not running or waited for the owner does not count.
+        if event.type is not EventType.RUN_RESUMED and not run.waiting_for_owner:
             run.seconds += max(0, (event.time - run.last_time).total_seconds())
         run.last_time = event.time
 
         match event.type:
             case EventType.MODEL_REQUESTED:
                 run.model_calls += 1
+                run.tools_problem = str(event.data.get("tools_problem", ""))
             case EventType.MODEL_RESPONDED:
                 response = ModelResponse.model_validate(event.data)
                 run.usage += response.usage
@@ -91,11 +94,16 @@ class History:
                 self.context.add(response.message)
             case EventType.TOOL_STARTED:
                 run.started_calls.add(str(event.data["id"]))
+            case EventType.APPROVAL_NEEDED:
+                run.waiting_for_owner.add(str(event.data["tool_call_id"]))
             case EventType.TOOL_FINISHED:
                 result = ToolMessage.model_validate(event.data)
+                run.waiting_for_owner.discard(result.tool_call_id)
                 run.results[result.tool_call_id] = result
                 if not self.waiting_calls:
                     self._add_results(run)
+            case EventType.RUN_RESUMED:
+                run.waiting_for_owner = set()  # The tools ask again if they still need it.
             case EventType.RUN_FINISHED:
                 self._add_results(run)
                 self.run = None

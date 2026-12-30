@@ -4,13 +4,16 @@ from pathlib import Path
 import pytest
 from fakes import FakeModel, answer, ask_tools, call
 
+from jarvis_evals.world import World
 from jarvis_harness.cli import DATABASE_VARIABLE, main
 from jarvis_harness.model import ModelError
 
 
 @pytest.fixture(autouse=True)
-def no_database(monkeypatch: pytest.MonkeyPatch) -> None:
+def nothing_real(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Never use the database or the tool gateway of the person who runs the tests."""
     monkeypatch.delenv(DATABASE_VARIABLE, raising=False)
+    monkeypatch.setattr("jarvis_harness.cli.DEFAULT_KEYS", tmp_path / "no-keys")
 
 
 def test_version_is_shown(capsys: pytest.CaptureFixture[str]) -> None:
@@ -30,14 +33,17 @@ def test_one_question_prints_the_answer_and_writes_a_log(
     assert len(list(tmp_path.glob("*.jsonl"))) == 1
 
 
-def test_steps_shows_the_tool_calls(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    model = FakeModel(ask_tools(call("get_time", '{"timezone": "UTC"}')), answer("Noon"))
+def test_steps_shows_the_tool_calls(
+    tmp_path: Path, world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = FakeModel(ask_tools(call("time_get_time", '{"timezone": "UTC"}')), answer("Noon"))
+    gateway = ["--gateway", world.url, "--keys", str(world.keys)]
 
-    main(["Time?", "--steps", "--logs", str(tmp_path)], model)
+    main(["Time?", "--steps", "--logs", str(tmp_path), *gateway], model)
 
     out = capsys.readouterr().out
-    assert '-> get_time({"timezone": "UTC"})' in out
-    assert "[tool: get_time]" in out
+    assert '-> time_get_time({"timezone": "UTC"})' in out
+    assert "[tool: time_get_time]" in out
     assert "Noon" in out
 
 
@@ -67,7 +73,7 @@ def test_chat_remembers_earlier_messages(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 def test_a_run_limit_can_be_set(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    model = FakeModel(ask_tools(call("get_time", '{"timezone": "UTC"}')))
+    model = FakeModel(ask_tools(call("time_get_time", '{"timezone": "UTC"}')))
 
     assert main(["Time?", "--max-tokens", "5", "--logs", str(tmp_path)], model) == 1
     assert "token_limit" in capsys.readouterr().err
@@ -137,4 +143,17 @@ def test_a_cut_off_answer_is_shown_with_the_reason(
 
     printed = capsys.readouterr()
     assert printed.out == "Half an ans\n"
-    assert printed.err.startswith("The answer was cut off")
+    assert "The answer was cut off" in printed.err
+
+
+def test_without_the_gateway_the_agent_still_answers_and_says_so(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = FakeModel(answer("Hello"))
+
+    assert main(["Hi", "--logs", str(tmp_path)], model) == 0
+
+    printed = capsys.readouterr()
+    assert printed.out == "Hello\n"
+    assert "No tools can be used right now. There is no key in" in printed.err
+    assert "No tools can be used right now." in model.requests[0][0].content

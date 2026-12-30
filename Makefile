@@ -4,7 +4,8 @@
 # Run every check. Changes no source files.
 check: check-harness check-tool-gateway
 
-check-harness:
+# The tests use the real tool gateway.
+check-harness: build
 	cd harness && uv sync --locked --quiet
 	cd harness && uv run --locked ruff format --check .
 	cd harness && uv run --locked ruff check .

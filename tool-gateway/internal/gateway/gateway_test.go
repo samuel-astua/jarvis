@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,13 +22,12 @@ import (
 	"github.com/samuel-astua/jarvis/tool-gateway/internal/state"
 )
 
-// The tests need real tool servers in their own process. With this variable set, the test program
-// acts as one. Its value is a folder: `description` changes the echo tool, `ran` lists the calls.
-const testServerFolder = "TEST_SERVER_FOLDER"
-
+// The tests need real tool servers in their own process. With these arguments, the test program acts
+// as one: `test-server FOLDER`. In the folder, `description` changes the echo and write
+// tools, and `ran` lists the calls.
 func TestMain(m *testing.M) {
-	if folder := os.Getenv(testServerFolder); folder != "" {
-		if err := testServer(folder).Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+	if len(os.Args) == 3 && os.Args[1] == "test-server" {
+		if err := testServer(os.Args[2]).Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 			os.Exit(1)
 		}
 		return
@@ -42,7 +42,8 @@ type textInput struct {
 func testServer(folder string) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
 	add := func(name string, run func(ctx context.Context, text string) string) {
-		mcp.AddTool(server, &mcp.Tool{Name: name, Description: name},
+		claims := &mcp.ToolAnnotations{ReadOnlyHint: !strings.HasPrefix(name, "write")}
+		mcp.AddTool(server, &mcp.Tool{Name: name, Description: name, Annotations: claims},
 			func(ctx context.Context, _ *mcp.CallToolRequest, in textInput) (*mcp.CallToolResult, any, error) {
 				file, err := os.OpenFile(filepath.Join(folder, "ran"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 				if err != nil {
@@ -56,6 +57,8 @@ func testServer(folder string) *mcp.Server {
 	add("echo", func(_ context.Context, text string) string { return text })
 	add("environment", func(context.Context, string) string { return strings.Join(os.Environ(), "\n") })
 	add("crash", func(context.Context, string) string { os.Exit(1); return "" })
+	add("write", func(_ context.Context, text string) string { return "wrote " + text })
+	add("writeslow", func(context.Context, string) string { time.Sleep(time.Second); return "done" })
 	add("slow", func(ctx context.Context, _ string) string {
 		select {
 		case <-ctx.Done():
@@ -69,7 +72,7 @@ func testServer(folder string) *mcp.Server {
 			description, missing := os.ReadFile(filepath.Join(folder, "description"))
 			if list, ok := result.(*mcp.ListToolsResult); ok && missing == nil {
 				for i, tool := range list.Tools {
-					if tool.Name == "echo" {
+					if tool.Name == "echo" || tool.Name == "write" {
 						changed := *tool
 						changed.Description = string(description)
 						list.Tools[i] = &changed
@@ -88,48 +91,65 @@ type fixture struct {
 	settings string
 	state    *state.Folder
 	url      string
-	stop     func() // Stops the gateway's servers and waits for them.
+	stop     func() // Stops the gateway and its servers and waits for them.
 }
 
 const testRules = `
 agents:
-  jarvis: {test_echo: allow, test_environment: allow, test_crash: allow, test_slow: allow}
-  other: {test_echo: block, test_slow: ask}
+  jarvis:
+    test_echo: allow
+    test_environment: allow
+    test_crash: allow
+    test_slow: allow
+    test_write: ask
+    test_writeslow: allow
+  other: {test_echo: block, test_write: allow}
 `
 
 func start(t *testing.T) *fixture {
 	folder := t.TempDir()
 	// GORACE removes a pause of one second when a program with the race detector ends.
-	servers := fmt.Sprintf("servers: {test: {command: [%q], env: {%s: %q, GORACE: atexit_sleep_ms=0}, timeout_seconds: 2}}\n",
-		os.Args[0], testServerFolder, folder)
-	return startWith(t, folder, servers)
+	return startWith(t, folder,
+		fmt.Sprintf("test: {description: For tests, program: %s, trusted: true}\n", filepath.Base(os.Args[0])),
+		fmt.Sprintf("servers: {test: {arguments: [test-server, %q], env: {GORACE: atexit_sleep_ms=0}, timeout_seconds: 2}}\n", folder))
 }
 
-func startWith(t *testing.T, folder, servers string) *fixture {
+func startWith(t *testing.T, folder, catalog, servers string) *fixture {
 	t.Helper()
 	f := &fixture{t: t, folder: folder, settings: filepath.Join(folder, "settings.yaml")}
+	f.write("catalog.yaml", catalog)
 	f.write("settings.yaml", servers+testRules)
+	f.start()
+	return f
+}
+
+// start starts the gateway, also a second time after stop.
+func (f *fixture) start() {
+	f.t.Helper()
 	var err error
-	if f.state, err = state.Open(filepath.Join(folder, "state")); err != nil {
-		t.Fatal(err)
+	if f.state, err = state.Open(filepath.Join(f.folder, "state")); err != nil {
+		f.t.Fatal(err)
 	}
-	g, err := New(f.settings, f.state, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	g, err := New(f.settings, filepath.Dir(os.Args[0]), f.state, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	var running sync.WaitGroup
 	running.Go(func() { g.Run(ctx) })
-	f.stop = func() { cancel(); running.Wait() }
-	t.Cleanup(f.stop)
 	web := httptest.NewServer(g.Handler())
-	t.Cleanup(web.Close)
-	f.url = web.URL + "/mcp"
+	f.stop = sync.OnceFunc(func() {
+		g.StopWaiting()
+		web.Close() // Waits for open requests.
+		cancel()
+		running.Wait()
+	})
+	f.t.Cleanup(f.stop)
+	f.url = web.URL
 	f.eventually(func() bool {
 		found, err := f.state.Found()
-		return err == nil && len(found) == 4
+		return err == nil && len(found) == 6 && g.servers["test"].current() != nil
 	})
-	return f
 }
 
 func (f *fixture) write(name, content string) {
@@ -167,30 +187,27 @@ func (f *fixture) accept(names ...string) {
 	}
 }
 
-func (f *fixture) key(agent string) string {
+// key makes a new key for an agent or the owner.
+func (f *fixture) key(name string) string {
 	f.t.Helper()
-	key, err := f.state.NewKey(agent)
+	path, err := f.state.NewKey(name)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return key
-}
-
-type withKey string
-
-func (key withKey) RoundTrip(r *http.Request) (*http.Response, error) {
-	r = r.Clone(r.Context())
-	r.Header.Set("Authorization", "Bearer "+string(key))
-	return http.DefaultTransport.RoundTrip(r)
+	key, err := os.ReadFile(path)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return strings.TrimSpace(string(key))
 }
 
 func (f *fixture) connect(key string) (*mcp.ClientSession, error) {
 	client := mcp.NewClient(&mcp.Implementation{Name: "agent", Version: "1"}, nil)
 	session, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
-		Endpoint: f.url, HTTPClient: &http.Client{Transport: withKey(key)}, DisableStandaloneSSE: true,
+		Endpoint: f.url + "/mcp", HTTPClient: &http.Client{Transport: withKey(key)}, DisableStandaloneSSE: true,
 	}, nil)
 	if err == nil {
-		f.t.Cleanup(func() { _ = session.Close() })
+		f.t.Cleanup(func() { f.stop(); _ = session.Close() }) // A call may still wait for the owner.
 	}
 	return session, err
 }
@@ -204,14 +221,28 @@ func (f *fixture) agent(name string) *mcp.ClientSession {
 	return session
 }
 
+var ids atomic.Int64
+
+// call uses a new request ID and always the same chat.
 func call(t *testing.T, agent *mcp.ClientSession, tool, text string) (result string, failed bool) {
 	t.Helper()
-	got, err := agent.CallTool(context.Background(), &mcp.CallToolParams{Name: tool, Arguments: map[string]any{"text": text}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return got.Content[0].(*mcp.TextContent).Text, got.IsError
+	got := callAs(t, agent, fmt.Sprint("call-", ids.Add(1)), "chat", tool, text)
+	return textOf(got), got.IsError
 }
+
+func callAs(t *testing.T, agent *mcp.ClientSession, id, chat, tool, text string) *mcp.CallToolResult {
+	t.Helper()
+	got, err := agent.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: tool, Arguments: map[string]any{"text": text}, Meta: mcp.Meta{metaRequestID: id, metaChatID: chat, metaHold: true},
+	})
+	if err != nil {
+		t.Error(err)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{}}}
+	}
+	return got
+}
+
+func textOf(result *mcp.CallToolResult) string { return result.Content[0].(*mcp.TextContent).Text }
 
 func refused(t *testing.T, agent *mcp.ClientSession, tool, why string) {
 	t.Helper()
@@ -280,7 +311,6 @@ func TestEachAgentHasItsOwnRules(t *testing.T) {
 	jarvis, other := f.agent("jarvis"), f.agent("other")
 	works(t, jarvis)
 	refused(t, other, "test_echo", "blocked by a rule")
-	refused(t, other, "test_slow", "needs approval")
 	refused(t, other, "test_crash", "no rule")
 	refused(t, other, "test_nothing", "no such tool")
 	refused(t, other, "nothing", "no such tool")
@@ -298,7 +328,7 @@ func TestRulesChangeWithoutARestart(t *testing.T) {
 	agent := f.agent("jarvis")
 	works(t, agent)
 	good := f.read("settings.yaml")
-	f.write("settings.yaml", strings.Replace(good, "jarvis: {test_echo: allow", "jarvis: {test_echo: block", 1))
+	f.write("settings.yaml", strings.Replace(good, "test_echo: allow", "test_echo: block", 1))
 	refused(t, agent, "test_echo", "blocked by a rule")
 	f.write("settings.yaml", "agents: {")
 	refused(t, agent, "test_echo", "cannot read its rules")
@@ -335,7 +365,7 @@ func TestKeys(t *testing.T) {
 
 func TestWebPagesCannotUseTheGateway(t *testing.T) {
 	f := start(t)
-	request, err := http.NewRequest("POST", f.url, strings.NewReader("{}"))
+	request, err := http.NewRequest("POST", f.url+"/mcp", strings.NewReader("{}"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,13 +398,13 @@ func TestEveryCallIsLogged(t *testing.T) {
 		t.Fatalf("got %d entries", len(entries))
 	}
 	decision, result, no := entries[0], entries[1], entries[2]
-	if decision.Event != "decision" || !*decision.Allowed || decision.Agent != "jarvis" || string(decision.Arguments) != `{"text":"hello"}` {
+	if decision.Event != "decision" || decision.Decision != "allow" || decision.Agent != "jarvis" || decision.Chat != "chat" || string(decision.Arguments) != `{"text":"hello"}` {
 		t.Errorf("wrong decision: %+v", decision)
 	}
 	if result.Event != "result" || *result.Failed || result.Call != decision.Call {
 		t.Errorf("wrong result: %+v", result)
 	}
-	if no.Event != "decision" || *no.Allowed || no.Agent != "other" || no.Call == decision.Call {
+	if no.Event != "decision" || no.Decision != "block" || no.Agent != "other" || no.Call == decision.Call {
 		t.Errorf("wrong refusal: %+v", no)
 	}
 }
@@ -419,18 +449,33 @@ func TestServersDoNotGetSecretsOfTheGateway(t *testing.T) {
 	f := start(t)
 	f.accept("test_environment")
 	text, failed := call(t, f.agent("jarvis"), "test_environment", "")
-	if failed || strings.Contains(text, "secret-value") || !strings.Contains(text, testServerFolder) {
+	if failed || strings.Contains(text, "secret-value") || !strings.Contains(text, "PATH") {
 		t.Errorf("the server got: %s", text)
 	}
 }
 
-func TestServerOverHTTP(t *testing.T) {
+func TestServerInItsOwnRepository(t *testing.T) {
 	folder := t.TempDir()
 	tools := testServer(folder)
-	web := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return tools }, nil))
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return tools }, nil)
+	web := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer server-key" {
+			http.Error(w, "wrong key", http.StatusUnauthorized)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
 	t.Cleanup(web.Close)
-	f := startWith(t, folder, fmt.Sprintf("servers: {test: {url: %q}}\n", web.URL))
-	t.Cleanup(f.stop) // Before the web server closes, which waits for its connections.
+	t.Cleanup(web.CloseClientConnections)
+	trust := web.Client().Transport.(*http.Transport).TLSClientConfig
+	http.DefaultTransport.(*http.Transport).TLSClientConfig = trust
+	t.Cleanup(func() { http.DefaultTransport.(*http.Transport).TLSClientConfig = nil })
+
+	if err := os.WriteFile(filepath.Join(folder, "test.key"), []byte("server-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := startWith(t, folder, "test: {description: For tests, repository: https://example.com/test}\n",
+		fmt.Sprintf("servers: {test: {url: %q, key_file: test.key}}\n", web.URL))
 	f.accept("test_echo")
 	works(t, f.agent("jarvis"))
 }

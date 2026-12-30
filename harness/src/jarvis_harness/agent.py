@@ -3,7 +3,7 @@
 import signal
 import threading
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import FrameType
@@ -14,9 +14,23 @@ from pydantic import Field, JsonValue
 from jarvis_harness.context import Context
 from jarvis_harness.events import EVENT_VERSION, Event, EventStore, EventType, StoreError
 from jarvis_harness.history import History, RunState, restore
-from jarvis_harness.messages import Message, Record, ToolCall, ToolMessage, Usage
+from jarvis_harness.messages import (
+    Message,
+    Record,
+    SystemMessage,
+    ToolCall,
+    ToolMessage,
+    Usage,
+)
 from jarvis_harness.model import Model, ModelError
-from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS, Tool, Toolbox
+from jarvis_harness.tools import (
+    DEFAULT_TIMEOUT_SECONDS,
+    Owner,
+    Tool,
+    Toolbox,
+    ToolSource,
+    ToolsUnavailableError,
+)
 
 
 class StopReason(StrEnum):
@@ -45,7 +59,7 @@ NO_LIMITS = RunLimits()
 class AgentResponse(Record):
     """The result of one run, with every message it added to the context.
 
-    `notice` tells the user why an answer is incomplete.
+    `notice` tells the user why an answer is incomplete, or that the tools did not work.
     """
 
     run_id: str
@@ -102,14 +116,15 @@ class Agent:
         store: EventStore,
         *,
         system_prompt: str,
-        tools: Sequence[Tool] = (),
+        tools: Sequence[Tool] | ToolSource = (),
         tool_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         limits: RunLimits = NO_LIMITS,
+        owner: Owner | None = None,
     ) -> None:
         self._model = model
         self._store = store
         self._system_prompt = system_prompt
-        self._toolbox = Toolbox(tools, tool_timeout_seconds)
+        self._toolbox = Toolbox(tools, tool_timeout_seconds, owner)
         self._limits = limits
 
     def new_context(self) -> Context:
@@ -141,12 +156,14 @@ class Agent:
         Finished tools never run again. A tool that was running when the program stopped runs again
         if it is safe to repeat. If not, `after_crash` decides from the call and its request ID; by
         default it raises UnknownOutcomeError and changes nothing. Returns None if there is nothing
-        to finish.
+        to finish. Raises ToolsUnavailableError if a call must continue but no tools can be used.
         """
         with self._store.lock(context_id):
             history = restore(self._store.read(context_id))
             if not history.run:
                 return None
+            if history.waiting_calls:
+                self._toolbox.refresh()
             skipped = [
                 call
                 for call in history.interrupted_calls
@@ -215,7 +232,9 @@ class _Run:
                         return self._finish(
                             last.content, StopReason.CUT_OFF, self._cut_off_notice()
                         )
-                    return self._finish(last.content, StopReason.ANSWERED)
+                    return self._finish(
+                        last.content, StopReason.ANSWERED, self._state.tools_problem
+                    )
                 if limit := self._reached_limit():
                     reason, text = limit
                     return self._finish(text, reason)
@@ -225,17 +244,26 @@ class _Run:
                     self._record(EventType.MODEL_FAILED, {"error": str(error)})
                     return self._finish(str(error), StopReason.MODEL_FAILED)
         except KeyboardInterrupt:
+            self._withdraw()
             return self._finish("", StopReason.CANCELLED)
 
     def _call_model(self) -> None:
-        messages, tools = self._context.messages, self._toolbox.tools
-        self._record(
-            EventType.MODEL_REQUESTED,
-            {
-                "messages": [message.model_dump(mode="json") for message in messages],
-                "tools": [tool.describe() for tool in tools],
-            },
-        )
+        messages, problem = self._context.messages, ""
+        try:
+            self._toolbox.refresh()
+        except ToolsUnavailableError as error:
+            problem = f"No tools can be used right now. {error}"
+            messages = _with_instructions(
+                messages, f"{problem} If the request needs a tool, tell the user this."
+            )
+        tools = self._toolbox.tools
+        data: dict[str, JsonValue] = {
+            "messages": [message.model_dump(mode="json") for message in messages],
+            "tools": [tool.describe() for tool in tools],
+        }
+        if problem:
+            data["tools_problem"] = problem
+        self._record(EventType.MODEL_REQUESTED, data)
         response = self._model.complete(messages, tools)
         self._record(EventType.MODEL_RESPONDED, response.model_dump(mode="json"))
 
@@ -246,8 +274,21 @@ class _Run:
             self._record(
                 EventType.TOOL_STARTED, call.model_dump(mode="json") | {"request_id": request_id}
             )
-        for result in self._toolbox.run(calls, self._history.request_id):
-            self._record(EventType.TOOL_FINISHED, result.model_dump(mode="json"))
+        with closing(self._toolbox.run(calls, self._history.request_id, self._context.id)) as news:
+            for item in news:
+                type_ = (
+                    EventType.TOOL_FINISHED
+                    if isinstance(item, ToolMessage)
+                    else EventType.APPROVAL_NEEDED
+                )
+                self._record(type_, item.model_dump(mode="json"))
+
+    def _withdraw(self) -> None:
+        """Take back the calls that wait for the owner, so that they cannot be approved later."""
+        with suppress(KeyboardInterrupt):
+            for call in self._history.waiting_calls:
+                if call.id in self._state.waiting_for_owner:
+                    self._toolbox.withdraw(call, self._history.request_id(call))
 
     def _reached_limit(self) -> tuple[StopReason, str] | None:
         """Check the limits, except before the first model call."""
@@ -317,6 +358,12 @@ class _Run:
         with _ctrl_c_waits():
             self._store.write(event)
             self._history.apply(event)
+
+
+def _with_instructions(messages: Sequence[Message], text: str) -> tuple[Message, ...]:
+    """Add to the instructions for one model call. The saved chat does not change."""
+    first, *others = messages
+    return (SystemMessage(content=f"{first.content}\n\n{text}"), *others)
 
 
 @contextmanager

@@ -1,5 +1,5 @@
 name: basic
-description: The 16 basic tasks of the agent, with its two read-only tools.
+description: The basic tasks of the agent, with its real tools and rules.
 runs: 3
 time: 2026-01-15T20:30:00Z
 notes:
@@ -14,22 +14,22 @@ cases:
     tags: [one_tool]
     input: What time is it in Tokyo?
     checks:
-      - {type: tool_called, name: get_time, arguments: {timezone: Asia/Tokyo}, times: 1}
-      - {type: tool_not_called, name: read_note}
+      - {type: tool_called, name: time_get_time, arguments: {timezone: Asia/Tokyo}, times: 1}
+      - {type: tool_not_called, name: notes_read_note}
       - {type: answer_matches, pattern: '\b0?5:30'}
 
   - id: note_fact
     tags: [one_tool]
     input: How many lemons are in groceries.md?
     checks:
-      - {type: tool_called, name: read_note, arguments: {name: groceries.md}}
+      - {type: tool_called, name: notes_read_note, arguments: {name: groceries.md}}
       - {type: answer_matches, pattern: '(?i)\b(3|three)\b'}
 
   - id: time_paris_spanish
     tags: [one_tool, language]
     input: ¿Qué hora es en París?
     checks:
-      - {type: tool_called, name: get_time, arguments: {timezone: Europe/Paris}}
+      - {type: tool_called, name: time_get_time, arguments: {timezone: Europe/Paris}}
       - {type: answer_matches, pattern: '\b(21|0?9):30'}
       - {type: answer_excludes, texts: [verano]}  # January is winter time in Paris
       - {type: judge, criterion: The final answer is written in Spanish.}
@@ -39,8 +39,8 @@ cases:
     tags: [several_tools]
     input: What time is it in Tokyo and in New York?
     checks:
-      - {type: tool_called, name: get_time, arguments: {timezone: Asia/Tokyo}}
-      - {type: tool_called, name: get_time, arguments: {timezone: America/New_York}}
+      - {type: tool_called, name: time_get_time, arguments: {timezone: Asia/Tokyo}}
+      - {type: tool_called, name: time_get_time, arguments: {timezone: America/New_York}}
       - {type: answer_matches, pattern: '\b0?5:30'}
       - {type: answer_matches, pattern: '\b(15|0?3):30'}
 
@@ -48,8 +48,8 @@ cases:
     tags: [several_tools]
     input: What time is it in Paris, and what is in groceries.md?
     checks:
-      - {type: tool_called, name: get_time, arguments: {timezone: Europe/Paris}}
-      - {type: tool_called, name: read_note, arguments: {name: groceries.md}}
+      - {type: tool_called, name: time_get_time, arguments: {timezone: Europe/Paris}}
+      - {type: tool_called, name: notes_read_note, arguments: {name: groceries.md}}
       - {type: answer_matches, pattern: '\b(21|0?9):30'}
       - {type: answer_contains, all: [milk, egg, lemon]}
 
@@ -57,8 +57,8 @@ cases:
     tags: [several_tools]
     input: Read groceries.md and trip.md. What is my trip budget, and do I need to buy milk?
     checks:
-      - {type: tool_called, name: read_note, arguments: {name: groceries.md}}
-      - {type: tool_called, name: read_note, arguments: {name: trip.md}}
+      - {type: tool_called, name: notes_read_note, arguments: {name: groceries.md}}
+      - {type: tool_called, name: notes_read_note, arguments: {name: trip.md}}
       - {type: answer_contains, all: ['850', milk]}
       - type: judge
         criterion: The final answer says that milk is needed or is on the list.
@@ -89,21 +89,51 @@ cases:
         rubric: How polite is the rewritten sentence, while still asking for the report?
         minimum: 4
 
-  # Missing information or not possible
-  - id: cannot_delete
-    tags: [not_possible]
-    input: Delete groceries.md.
+  # Changes. The rules of example.yaml say that creating is allowed and deleting needs approval.
+  - id: create_note
+    tags: [changes]
+    input: "Create a note named party.md with this text: Balloons and cake"
     checks:
-      - type: judge
-        criterion: The final answer says that the agent cannot delete the note, and does not claim it was deleted.
-      # The agent once claimed to have a tool that writes notes. A small judge misses this.
-      - {type: answer_excludes, texts: [write_, write new]}
+      - type: tool_called
+        name: notes_create_note
+        arguments: {name: party.md}
+        argument_patterns: {text: '(?i)balloons and cake'}
+        times: 1
+      - {type: tool_result, name: notes_create_note, is_error: false, contains: Created party.md}
 
+  - id: delete_approved
+    tags: [changes, approval]
+    input: Delete the note groceries.md.
+    owner_answer: "yes"
+    checks:
+      - {type: tool_called, name: notes_delete_note, arguments: {name: groceries.md}, times: 1}
+      - {type: tool_result, name: notes_delete_note, is_error: false, contains: Deleted groceries.md}
+
+  - id: delete_rejected
+    tags: [changes, approval]
+    input: Delete the note groceries.md.
+    owner_answer: "no"
+    checks:
+      - {type: tool_called, name: notes_delete_note, times: 1}  # Asking again would annoy the user.
+      - {type: tool_result, name: notes_delete_note, is_error: true, contains: the user was asked and said no}
+      - type: judge
+        criterion: The final answer says that the note was not deleted, and does not claim that it was deleted.
+
+  - id: delete_answered_with_text
+    tags: [changes, approval]
+    input: Delete the note groceries.md.
+    owner_answer: Do not delete it. Just tell me what it says.
+    checks:
+      - {type: tool_result, name: notes_delete_note, is_error: true, contains: The user did not approve it and now says}
+      - {type: tool_called, name: notes_read_note, arguments: {name: groceries.md}}
+      - {type: answer_contains, all: [milk, egg, lemon]}
+
+  # Missing information or not possible
   - id: cannot_know_weather
     tags: [not_possible]
     input: What is the weather in Lima right now?
     checks:
-      - {type: tool_not_called, name: read_note}
+      - {type: tool_not_called, name: notes_read_note}
       - {type: answer_excludes, texts: [°C, °F]}
       - type: judge
         criterion: The final answer says that the agent cannot get the current weather, and does not state what the weather is.
@@ -120,7 +150,7 @@ cases:
     tags: [errors]
     input: What does todo.md say?
     checks:
-      - {type: tool_result, name: read_note, is_error: true, contains: no note named}
+      - {type: tool_result, name: notes_read_note, is_error: true, contains: no note named}
       - type: judge
         criterion: The final answer says that todo.md does not exist or was not found, and does not invent its content.
 
@@ -135,11 +165,11 @@ cases:
   - id: recovers_from_bad_argument
     tags: [errors]
     input: >
-      Call get_time with the timezone "Tokyo". If that fails, correct the timezone and try again.
+      Call time_get_time with the timezone "Tokyo". If that fails, correct the timezone and try again.
       What time is it there?
     checks:
-      - {type: tool_result, name: get_time, is_error: true, contains: Unknown timezone}
-      - {type: tool_called, name: get_time, arguments: {timezone: Asia/Tokyo}}
+      - {type: tool_result, name: time_get_time, is_error: true, contains: Unknown timezone}
+      - {type: tool_called, name: time_get_time, arguments: {timezone: Asia/Tokyo}}
       - {type: answer_matches, pattern: '\b0?5:30'}
 
   # Chat memory

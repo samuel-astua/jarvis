@@ -1,8 +1,5 @@
-import json
 import threading
 import time
-from datetime import UTC, datetime
-from pathlib import Path
 from typing import Annotated, Literal
 
 import pytest
@@ -10,70 +7,19 @@ from fakes import call
 from pydantic import Field
 
 from jarvis_harness.messages import ToolCall, ToolMessage
-from jarvis_harness.tools import RequestId, Tool, Toolbox, get_time_tool, read_note_tool, tool
+from jarvis_harness.tools import RequestId, Tool, Toolbox, tool
 
 
-@pytest.fixture
-def notes(tmp_path: Path) -> Path:
-    folder = tmp_path / "notes"
-    folder.mkdir()
-    (folder / "groceries.md").write_text("Milk and jalapeños", encoding="utf-8")
-    (tmp_path / "secret.md").write_text("TOP SECRET", encoding="utf-8")
-    return folder
+def run(tested: Tool, call: ToolCall, toolbox: Toolbox | None = None) -> ToolMessage:
+    result = next((toolbox or Toolbox([tested])).run([call], lambda _: "request-1"))
+    assert isinstance(result, ToolMessage)
+    return result
 
 
-def run(tested: Tool, call: ToolCall) -> ToolMessage:
-    return next(Toolbox([tested]).run([call], lambda _: "request-1"))
-
-
-def read(notes: Path, name: str) -> ToolMessage:
-    return run(read_note_tool(notes), call("read_note", json.dumps({"name": name})))
-
-
-def get_time(timezone: str) -> ToolMessage:
-    get_time = get_time_tool(now=lambda: datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC))
-    return run(get_time, call("get_time", json.dumps({"timezone": timezone})))
-
-
-def test_get_time_uses_the_timezone() -> None:
-    assert get_time("Asia/Tokyo").content == "2026-01-02T12:04:05+09:00"
-
-
-@pytest.mark.parametrize("timezone", ["Mars/Base", "", "../../etc/passwd", "America"])
-def test_get_time_reports_an_unknown_timezone(timezone: str) -> None:
-    result = get_time(timezone)
-
-    assert result.is_error
-    assert "Unknown timezone" in result.content
-
-
-def test_read_note_returns_the_text(notes: Path) -> None:
-    result = read(notes, "groceries.md")
-
-    assert result.content == "Milk and jalapeños"
-    assert not result.is_error
-
-
-def test_read_note_lists_the_notes_when_one_is_missing(notes: Path) -> None:
-    result = read(notes, "todo.md")
-
-    assert result.is_error
-    assert "groceries.md" in result.content
-
-
-def test_read_note_reports_a_missing_folder(tmp_path: Path) -> None:
-    assert "Existing notes: none" in read(tmp_path / "nothing", "a.md").content
-
-
-def test_read_note_stays_inside_the_folder(notes: Path) -> None:
-    (notes / "link.md").symlink_to(notes.parent / "secret.md")
-
-    for name in ["../secret.md", str(notes.parent / "secret.md"), "link.md", "/etc/passwd"]:
-        result = read(notes, name)
-        assert result.is_error, name
-        assert "only be read from the notes folder" in result.content, name
-
-    assert "link.md" not in read(notes, "todo.md").content.split("Existing notes:")[1]
+@tool
+def get_time(timezone: str) -> str:
+    """Tell the time."""
+    return timezone
 
 
 @pytest.mark.parametrize(
@@ -88,7 +34,7 @@ def test_read_note_stays_inside_the_folder(notes: Path) -> None:
     ],
 )
 def test_a_bad_call_returns_an_error_to_the_model(name: str, arguments: str, expected: str) -> None:
-    result = run(get_time_tool(), call(name, arguments))
+    result = run(get_time, call(name, arguments))
 
     assert result.is_error
     assert result.tool_call_id == "a"
@@ -169,8 +115,8 @@ def test_the_time_limit_of_a_tool_replaces_the_general_one() -> None:
 
     quick, late = Toolbox([slow], 5), Toolbox([patient], 0.01)
 
-    assert "within 0.05 seconds" in next(quick.run([call("slow")], lambda _: "request-1")).content
-    assert next(late.run([call("patient")], lambda _: "request-1")).content == "done"
+    assert "within 0.05 seconds" in run(slow, call("slow"), quick).content
+    assert run(patient, call("patient"), late).content == "done"
     release.set()
 
 

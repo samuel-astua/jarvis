@@ -9,6 +9,7 @@ fake model.
 Start Ollama as described in the [main README](../../README.md), then, in `harness/`:
 
 ```bash
+make -C .. build                                          # the tool gateway
 uv run evals run evals/basic.yaml                         # every case, 3 runs each
 uv run evals run evals/basic.yaml --case time_tokyo --runs 1
 uv run evals run evals/basic.yaml --tag safety --label "new prompt"
@@ -22,12 +23,14 @@ Results are saved in `eval-results/`, which Git ignores.
 
 | File | What it tests |
 |---|---|
-| `basic.yaml` | The agent: 16 basic tasks |
+| `basic.yaml` | The agent: 19 basic tasks |
 | `judge.yaml` | The judge: prepared answers with a known verdict |
 
 ## Write an eval
 
 A suite is a YAML or JSON file. Its time and notes are made up, so correct answers never change.
+Each run starts its own [tool gateway](../../docs/adr/0010-tool-gateway.md) with the rules of
+[`example.yaml`](../../tool-gateway/example.yaml), and never touches your notes.
 
 ```yaml
 name: example
@@ -41,9 +44,10 @@ cases:
   - id: tokyo_and_note
     tags: [several_tools]
     input: What time is it in Tokyo, and what is in groceries.md?   # a list makes a chat
+    owner_answer: "no"           # default no; what you say if a tool needs approval
     checks:
       - type: tool_called
-        name: get_time
+        name: time_get_time
         arguments: {timezone: Asia/Tokyo}
       - type: answer_contains
         all: [milk, egg]

@@ -3,8 +3,6 @@
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Protocol
 
 from jarvis_evals.checks import (
@@ -20,9 +18,11 @@ from jarvis_evals.checks import (
 from jarvis_evals.judge import Judge
 from jarvis_evals.report import Report, Trial
 from jarvis_evals.suite import Case, Suite
+from jarvis_evals.world import PreparedOwner, open_world
 from jarvis_harness.agent import AgentResponse, StopReason
 from jarvis_harness.default_agent import create_agent
 from jarvis_harness.events import MemoryStore
+from jarvis_harness.gateway import Approvals, ToolGateway
 from jarvis_harness.messages import AssistantMessage, Message, Usage, UserMessage
 from jarvis_harness.model import Model, ModelInfo, ModelResponse
 from jarvis_harness.tools import Tool
@@ -52,14 +52,12 @@ class AgentTarget:
         return self._model.info
 
     def run(self, suite: Suite, case: Case) -> Transcript:
-        with TemporaryDirectory() as folder:
-            for name, text in (suite.notes | case.notes).items():
-                (Path(folder) / name).write_text(text, encoding="utf-8")
+        with open_world(suite.time, suite.notes | case.notes) as world:
             agent = create_agent(
                 _LimitedModel(self._model, suite.max_model_calls),
                 MemoryStore(),  # The report already holds every message.
-                notes=Path(folder),
-                now=lambda: suite.time,
+                tools=ToolGateway(world.url, world.keys),
+                owner=PreparedOwner(Approvals(world.url, world.keys), case.owner_answer),
                 tool_timeout_seconds=suite.tool_timeout_seconds,
             )
             context = agent.new_context()

@@ -168,7 +168,10 @@ class InterruptingStore(MemoryStore):
         super().write(event)
 
 
-@pytest.mark.parametrize("type_", [t for t in EventType if t is not EventType.RUN_RESUMED])
+OTHER_TESTS = (EventType.RUN_RESUMED, EventType.APPROVAL_NEEDED)
+
+
+@pytest.mark.parametrize("type_", [t for t in EventType if t not in OTHER_TESTS])
 def test_ctrl_c_at_any_moment_leaves_a_chat_that_still_works(type_: EventType) -> None:
     if type_ is EventType.MODEL_FAILED:
         model = FakeModel(ModelError("offline"), answer("Back"))

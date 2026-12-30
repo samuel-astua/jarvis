@@ -1,20 +1,22 @@
-"""Tools that the agent can run."""
+"""Tools that the agent can run.
+
+The real tools come from the tool gateway; see gateway.py. Functions can be tools too, which is
+useful in tests.
+"""
 
 import inspect
+import math
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime
-from pathlib import Path
+from collections.abc import Callable, Generator, Sequence
+from dataclasses import dataclass, field
 from queue import Empty, Queue
-from typing import Annotated, Any, get_args, get_origin, get_type_hints, overload
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from typing import Annotated, Any, Protocol, get_args, get_origin, get_type_hints, overload
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, create_model
 from pydantic.json_schema import GenerateJsonSchema
 
-from jarvis_harness.messages import ToolCall, ToolMessage
+from jarvis_harness.messages import Record, ToolCall, ToolMessage
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 
@@ -30,9 +32,89 @@ class RequestId(str):
     __slots__ = ()
 
 
+class ToolError(Exception):
+    """A call did not work. The model reads the message."""
+
+
+class ToolsUnavailableError(Exception):
+    """No tool can be used right now."""
+
+
+class ApprovalNeeded(Record):
+    """A call waits until the owner answers. `approval` is the ID to answer it with."""
+
+    tool_call_id: str
+    approval: str
+
+
+@dataclass
+class ToolRequest:
+    """What a tool knows about the call it works on.
+
+    `id` stays the same when a call is repeated after a crash. When `cancelled` is set, nobody waits
+    for the result anymore, so the tool must not start anything new.
+    """
+
+    id: str
+    chat_id: str = ""
+    needs_approval: Callable[[str], None] = lambda _: None
+    cancelled: threading.Event = field(default_factory=threading.Event)
+
+
+class Tool(Protocol):
+    """Something the model can ask for."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def timeout_seconds(self) -> float | None:
+        """Without a value, the time limit of the agent applies."""
+        ...
+
+    @property
+    def safe_to_repeat(self) -> bool:
+        """Whether a call that was running during a crash can run again without asking."""
+        ...
+
+    def describe(self) -> dict[str, JsonValue]:
+        """Return what the model is told about this tool."""
+        ...
+
+    def run(self, call: ToolCall, request: ToolRequest) -> str: ...
+
+    def withdraw(self, request: ToolRequest) -> None:
+        """Give up a call that waits for approval."""
+        ...
+
+
+class ToolSource(Protocol):
+    """A place with tools that can change at any time, such as the tool gateway."""
+
+    def tools(self) -> Sequence[Tool]:
+        """Return the tools of this moment, or raise ToolsUnavailableError."""
+        ...
+
+
+class Owner(Protocol):
+    """Asks the owner about a call, without stopping the other calls."""
+
+    def ask(self, approval: str) -> None:
+        """Show the question."""
+        ...
+
+    def check(self) -> None:
+        """Pass on the answer if there is one. Called several times a second."""
+        ...
+
+    def stop(self) -> None:
+        """The question is over, maybe because it was answered somewhere else."""
+        ...
+
+
 @dataclass(frozen=True)
-class Tool:
-    """Something the model can ask for. Usually made from a function with `tool`.
+class FunctionTool:
+    """A tool made from a function with `tool`.
 
     `arguments` checks what the model sends, and is also the schema that the model sees.
     Without `timeout_seconds`, the time limit of the agent applies.
@@ -58,18 +140,21 @@ class Tool:
         schema.pop("title", None)
         return {"name": self.name, "description": self.description, "parameters": schema}
 
-    def run(self, call: ToolCall, request_id: str) -> str:
+    def run(self, call: ToolCall, request: ToolRequest) -> str:
         """Check the arguments of a call and run the function."""
         try:
             checked = self.arguments.model_validate(call.parse_arguments())
         except ValidationError as error:
-            raise InvalidCallError(self._explain(error)) from error
+            raise ToolError(self._explain(error)) from error
         except ValueError as error:
-            raise InvalidCallError(f"Invalid arguments for {self.name}: {error}") from error
+            raise ToolError(f"Invalid arguments for {self.name}: {error}") from error
         values = {name: getattr(checked, name) for name in type(checked).model_fields}
         if self.request_id_argument:
-            values[self.request_id_argument] = RequestId(request_id)
+            values[self.request_id_argument] = RequestId(request.id)
         return self.function(**values)
+
+    def withdraw(self, request: ToolRequest) -> None:
+        pass  # A function never waits for approval.
 
     def _explain(self, error: ValidationError) -> str:
         problems: list[str] = []
@@ -88,10 +173,6 @@ class Tool:
         )
 
 
-class InvalidCallError(Exception):
-    """The model asked for something that cannot be run. The message tells it how to fix that."""
-
-
 class _SchemaWithoutTitles(GenerateJsonSchema):
     """Leaves out titles, which only repeat the names."""
 
@@ -108,7 +189,7 @@ def tool(
     description: str | None = None,
     timeout_seconds: float | None = None,
     safe_to_repeat: bool = False,
-) -> Tool: ...
+) -> FunctionTool: ...
 
 
 @overload
@@ -118,7 +199,7 @@ def tool(
     description: str | None = None,
     timeout_seconds: float | None = None,
     safe_to_repeat: bool = False,
-) -> Callable[[Callable[..., str]], Tool]: ...
+) -> Callable[[Callable[..., str]], FunctionTool]: ...
 
 
 def tool(
@@ -129,20 +210,20 @@ def tool(
     description: str | None = None,
     timeout_seconds: float | None = None,
     safe_to_repeat: bool = False,
-) -> Tool | Callable[[Callable[..., str]], Tool]:
+) -> FunctionTool | Callable[[Callable[..., str]], FunctionTool]:
     """Turn a function into a tool. Use it as `@tool` or `@tool(timeout_seconds=5)`.
 
     The name, the docstring and the types of the function become what the model sees.
     `Annotated[str, "..."]` describes an argument.
     """
 
-    def make(function: Callable[..., str]) -> Tool:
+    def make(function: Callable[..., str]) -> FunctionTool:
         tool_name = name or function.__name__
         text = description or inspect.getdoc(function)
         if not text:
             raise TypeError(f"The tool {tool_name} needs a docstring, so that the model knows it.")
         arguments, request_id_argument = _arguments_model(tool_name, function)
-        return Tool(
+        return FunctionTool(
             tool_name,
             text,
             arguments,
@@ -185,60 +266,114 @@ def _check_timeout(seconds: float) -> None:
         raise ValueError("A tool time limit must be more than 0 seconds.")
 
 
+CHECK_SECONDS = 0.1
+
+
 class Toolbox:
     """The tools available to an agent."""
 
     def __init__(
-        self, tools: Sequence[Tool] = (), timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+        self,
+        tools: Sequence[Tool] | ToolSource = (),
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        owner: Owner | None = None,
     ) -> None:
         _check_timeout(timeout_seconds)
-        self._tools = {tool.name: tool for tool in tools}
         self._timeout_seconds = timeout_seconds
-        if len(self._tools) != len(tools):
-            raise ValueError("Two tools have the same name.")
+        self._owner = owner
+        self._source = None if isinstance(tools, Sequence) else tools
+        self._tools: dict[str, Tool] = {}
+        if isinstance(tools, Sequence):
+            self._tools = {tool.name: tool for tool in tools}
+            if len(self._tools) != len(tools):
+                raise ValueError("Two tools have the same name.")
 
     @property
     def tools(self) -> tuple[Tool, ...]:
         return tuple(self._tools.values())
 
+    def refresh(self) -> None:
+        """Get the tools of this moment. If that fails, there are none until it works again."""
+        if self._source:
+            self._tools = {}
+            self._tools = {tool.name: tool for tool in self._source.tools()}
+
     def run(
-        self, calls: Sequence[ToolCall], request_id: Callable[[ToolCall], str]
-    ) -> Iterator[ToolMessage]:
+        self, calls: Sequence[ToolCall], request_id: Callable[[ToolCall], str], chat_id: str = ""
+    ) -> Generator[ToolMessage | ApprovalNeeded]:
         """Run the calls at the same time and return each result as soon as it is ready.
 
-        Every call gets a result: a failure or a timeout becomes an error the model can read.
+        Every call gets a result: a failure or a timeout becomes an error the model can read. A call
+        that needs approval says so first, and then has no time limit here.
         Python cannot stop a thread, so a tool that timed out may still finish later. Its result is
         then ignored. The threads are daemons, so a stuck tool does not keep the program open.
         """
-        results: Queue[ToolMessage] = Queue()
+        news: Queue[ToolMessage | ApprovalNeeded] = Queue()
         started = time.monotonic()
         waiting = {call.id: call for call in calls}
+        deadlines = {call.id: started + self._timeout(call) for call in calls}
+        approvals: dict[str, str] = {}  # The owner is asked about the first one.
+        asked: str | None = None
+        requests: dict[str, ToolRequest] = {}
 
-        def work(call: ToolCall) -> None:
-            results.put(self._result(call, request_id(call)))
+        def start(call: ToolCall) -> None:
+            def needs_approval(approval: str) -> None:
+                news.put(ApprovalNeeded(tool_call_id=call.id, approval=approval))
 
-        for call in calls:
-            threading.Thread(target=work, args=(call,), daemon=True).start()
-        while waiting:
-            next_deadline = started + min(self._timeout(call) for call in waiting.values())
-            try:
-                result = results.get(timeout=max(0, next_deadline - time.monotonic()))
-            except Empty:
-                late = [
-                    call
-                    for call in waiting.values()
-                    if time.monotonic() >= started + self._timeout(call)
-                ]
-                for call in late:
-                    del waiting[call.id]
+            request = ToolRequest(request_id(call), chat_id, needs_approval)
+            requests[call.id] = request
+            threading.Thread(
+                target=lambda: news.put(self._result(call, request)), daemon=True
+            ).start()
+
+        try:
+            for call in calls:
+                start(call)
+            while waiting:
+                limit = min(deadlines.values(), default=math.inf) - time.monotonic()
+                if approvals:
+                    limit = min(limit, CHECK_SECONDS)
+                try:
+                    item = news.get(timeout=max(0, limit) if limit < math.inf else None)
+                except Empty:
+                    item = None
+                if isinstance(item, ApprovalNeeded):
+                    if item.tool_call_id in waiting:
+                        del deadlines[item.tool_call_id]
+                        approvals[item.tool_call_id] = item.approval
+                        yield item
+                elif item and waiting.pop(item.tool_call_id, None):
+                    deadlines.pop(item.tool_call_id, None)
+                    approvals.pop(item.tool_call_id, None)
+                    if self._owner and asked == item.tool_call_id:
+                        asked = None
+                        self._owner.stop()
+                    yield item
+                for id_ in [id_ for id_, end in deadlines.items() if time.monotonic() >= end]:
+                    call = waiting.pop(id_)
+                    del deadlines[id_]
+                    requests[id_].cancelled.set()
                     yield _error(
                         call,
                         f"Timed out: {call.name} gave no result within {self._timeout(call):g} "
                         "seconds. It may still finish in the background.",
                     )
-                continue
-            if waiting.pop(result.tool_call_id, None):
-                yield result
+                if self._owner and approvals:
+                    if asked is None:
+                        asked = next(iter(approvals))
+                        self._owner.ask(approvals[asked])
+                    self._owner.check()
+        finally:
+            for id_ in waiting:
+                if id_ in requests:
+                    requests[id_].cancelled.set()
+            if self._owner and asked:
+                self._owner.stop()
+
+    def withdraw(self, call: ToolCall, request_id: str) -> None:
+        """Give up a call that waits for approval. It must not run later."""
+        if tool := self._tools.get(call.name):
+            tool.withdraw(ToolRequest(request_id))
 
     def is_safe_to_repeat(self, call: ToolCall) -> bool:
         tool = self._tools.get(call.name)
@@ -250,16 +385,16 @@ class Toolbox:
             self._timeout_seconds if tool is None else tool.timeout_seconds or self._timeout_seconds
         )
 
-    def _result(self, call: ToolCall, request_id: str) -> ToolMessage:
+    def _result(self, call: ToolCall, request: ToolRequest) -> ToolMessage:
         tool = self._tools.get(call.name)
         if tool is None:
             names = ", ".join(self._tools) or "none"
             return _error(call, f"There is no tool named {call.name!r}. Available tools: {names}.")
         try:
             return ToolMessage(
-                tool_call_id=call.id, name=call.name, content=tool.run(call, request_id)
+                tool_call_id=call.id, name=call.name, content=tool.run(call, request)
             )
-        except InvalidCallError as error:
+        except ToolError as error:
             return _error(call, str(error))
         except Exception as error:
             return _error(call, f"{type(error).__name__}: {error}")
@@ -267,46 +402,3 @@ class Toolbox:
 
 def _error(call: ToolCall, text: str) -> ToolMessage:
     return ToolMessage(tool_call_id=call.id, name=call.name, content=text, is_error=True)
-
-
-def get_time_tool(now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Tool:
-    """Create the tool that tells the time. Tests can pass a fixed clock."""
-
-    @tool(safe_to_repeat=True)
-    def get_time(
-        timezone: Annotated[str, "IANA name, for example Europe/Paris"],
-    ) -> str:
-        """Get the current date and time in a timezone."""
-        try:
-            zone = ZoneInfo(timezone)
-        except (ZoneInfoNotFoundError, ValueError, OSError) as error:
-            raise ValueError(
-                f"Unknown timezone {timezone!r}. Use a name such as Europe/Paris."
-            ) from error
-        return now().astimezone(zone).isoformat(timespec="seconds")
-
-    return get_time
-
-
-def read_note_tool(folder: Path) -> Tool:
-    """Create the tool that reads notes. It never reads outside `folder`."""
-    root = folder.resolve()
-
-    def is_note(path: Path) -> bool:
-        return path.resolve().is_relative_to(root) and path.is_file()
-
-    @tool(safe_to_repeat=True)
-    def read_note(
-        name: Annotated[str, "File name of the note, for example groceries.md"],
-    ) -> str:
-        """Read the full text of one note."""
-        path = root / name
-        if not path.resolve().is_relative_to(root):
-            raise PermissionError("Notes can only be read from the notes folder.")
-        if not is_note(path):
-            found = sorted(p.name for p in root.iterdir() if is_note(p)) if root.is_dir() else []
-            names = ", ".join(found) or "none"
-            raise FileNotFoundError(f"There is no note named {name!r}. Existing notes: {names}.")
-        return path.read_text(encoding="utf-8")
-
-    return read_note

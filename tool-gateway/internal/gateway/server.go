@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,7 +38,8 @@ var errNotConnected = errors.New("its server is not connected")
 type server struct {
 	name     string
 	settings settings.Server
-	folder   string
+	folder   string // Relative paths start here.
+	programs string // Where the basic servers are.
 	state    *state.Folder
 	log      *slog.Logger
 
@@ -86,7 +88,11 @@ func (s *server) connect(ctx context.Context) (*mcp.ClientSession, error) {
 	)
 	connecting, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
-	session, err := client.Connect(connecting, s.transport(), nil)
+	transport, err := s.transport()
+	if err != nil {
+		return nil, err
+	}
+	session, err := client.Connect(connecting, transport, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -101,19 +107,34 @@ func (s *server) connect(ctx context.Context) (*mcp.ClientSession, error) {
 	return session, nil
 }
 
-func (s *server) transport() mcp.Transport {
-	if s.settings.URL != "" {
-		return &mcp.StreamableClientTransport{Endpoint: s.settings.URL}
+// transport connects to a basic server by starting it, and to any other server over HTTPS.
+func (s *server) transport() (mcp.Transport, error) {
+	if s.settings.Entry.Program == "" {
+		transport := &mcp.StreamableClientTransport{Endpoint: s.settings.URL}
+		if s.settings.KeyFile != "" {
+			key, err := os.ReadFile(s.settings.KeyFile)
+			if err != nil {
+				return nil, err
+			}
+			// The library does not follow redirects to other hosts, so they cannot get the key.
+			transport.HTTPClient = &http.Client{Transport: withKey(strings.TrimSpace(string(key)))}
+		}
+		return transport, nil
 	}
-	program := s.settings.Command[0]
-	if strings.Contains(program, "/") && !filepath.IsAbs(program) {
-		program = filepath.Join(s.folder, program)
-	}
-	command := exec.Command(program, s.settings.Command[1:]...)
+	command := exec.Command(filepath.Join(s.programs, s.settings.Entry.Program), s.settings.Arguments...)
 	command.Dir = s.folder
 	command.Stderr = os.Stderr
 	command.Env = environment(s.settings.Env)
-	return &mcp.CommandTransport{Command: command}
+	return &mcp.CommandTransport{Command: command}, nil
+}
+
+// withKey adds a key to each request.
+type withKey string
+
+func (key withKey) RoundTrip(request *http.Request) (*http.Response, error) {
+	request = request.Clone(request.Context())
+	request.Header.Set("Authorization", "Bearer "+string(key))
+	return http.DefaultTransport.RoundTrip(request)
 }
 
 // environment gives a server only the basics and its own values, not the secrets of the gateway.
@@ -190,22 +211,24 @@ func (s *server) save(tools state.Tools) error {
 	return nil
 }
 
-func (s *server) call(ctx context.Context, tool string, arguments json.RawMessage) (*mcp.CallToolResult, error) {
+// call runs a tool. Servers get the ID of the request too, and can use it to recognize a repeated call.
+func (s *server) call(ctx context.Context, tool string, arguments json.RawMessage, requestID string) (*mcp.CallToolResult, error) {
 	session := s.current()
 	if session == nil {
 		return nil, errNotConnected
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.settings.Timeout())
 	defer cancel()
-	if len(arguments) == 0 {
-		arguments = json.RawMessage("{}")
+	call := &mcp.CallToolParams{Name: tool, Arguments: arguments}
+	if requestID != "" {
+		call.Meta = mcp.Meta{metaRequestID: requestID}
 	}
-	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: arguments})
+	result, err := session.CallTool(ctx, call)
 	switch {
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		return nil, fmt.Errorf("it gave no result within %s. It may still finish", s.settings.Timeout())
+		return nil, fmt.Errorf("it gave no result within %s. It may still finish its work", s.settings.Timeout())
 	case err != nil:
-		return nil, err
+		return nil, fmt.Errorf("%w. It may have done its work", err)
 	case result.NeedsInput():
 		return nil, errors.New("it asked for more input, which the gateway does not support")
 	}

@@ -39,8 +39,11 @@ func offer(t *testing.T, folder, description string) {
 
 func TestAccept(t *testing.T) {
 	folder := t.TempDir()
-	settings := "servers: {test: {command: [x]}}\nagents: {jarvis: {test_echo: allow, test_gone: ask}}"
+	settings := "servers: {test: {}}\nagents: {jarvis: {test_echo: allow, test_gone: ask}}"
 	if err := os.WriteFile(filepath.Join(folder, "settings.yaml"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "catalog.yaml"), []byte("test: {description: For tests, program: x}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	expect := func(want string, answer string, arguments ...string) {
@@ -64,10 +67,10 @@ func TestAccept(t *testing.T) {
 	expect(`"first"`, "", "show", "test_echo")
 	expect(`second \u202e`, "", "show", "test_echo")
 
-	if key, err := command(t, folder, "", "key", "jarvis"); err != nil || len(key) < 40 {
-		t.Errorf("got the key %q (%v)", key, err)
-	}
-	for _, wrong := range [][]string{{}, {"nothing"}, {"accept"}, {"show"}, {"key"}, {"key", "stranger"}, {"show", "test_x"}, {"tools", "x"}} {
+	expect("jarvis.key", "", "key", "jarvis")
+	expect("owner.key", "", "key", "owner")
+	expect("test    yes  this repository", "", "catalog")
+	for _, wrong := range [][]string{{}, {"nothing"}, {"accept"}, {"show"}, {"key"}, {"key", "stranger"}, {"show", "test_x"}, {"tools", "x"}, {"call", "stranger"}, {"answer", "x", "y"}} {
 		if _, err := command(t, folder, "", wrong...); err == nil {
 			t.Errorf("%v worked", wrong)
 		}

@@ -15,13 +15,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
-	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -32,12 +32,17 @@ import (
 
 const usage = `Usage: tool-gateway [-settings FILE] COMMAND
 
-  serve               start the gateway
-  tools               list the tools that the servers offer, and who may use them
-  show TOOL           show everything a tool says about itself
-  accept TOOL...      show tools and ask whether agents with a rule may use them
-  key AGENT           make a new key for an agent; an older one stops working
-  call [TOOL [JSON]]  act as an agent: list its tools or call one, with the key in TOOL_GATEWAY_KEY
+  serve                     start the gateway
+  answer [ID]               answer the calls that wait for you: yes, no, or a message to the agent
+
+  catalog                   list the servers that can be used, and which ones are on
+  tools                     list the tools that the servers offer, and who may use them
+  show TOOL                 show everything a tool says about itself
+  wait TOOL...              wait up to 10 seconds until the servers offer these tools
+  accept TOOL...            show tools and ask whether agents with a rule may use them
+
+  key NAME                  make a new key for an agent, or for the owner; an older one stops working
+  call AGENT [TOOL [JSON]]  act as an agent: list its tools or call one
 `
 
 // errUsage makes main print the usage.
@@ -47,7 +52,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, clean(err.Error()))
+		fmt.Fprintln(os.Stderr, gateway.Visible(err.Error()))
 		if errors.Is(err, errUsage) {
 			fmt.Fprint(os.Stderr, "\n", usage)
 		}
@@ -79,6 +84,16 @@ func run(ctx context.Context, arguments []string, in io.Reader, out io.Writer) e
 			return errUsage
 		}
 		return serve(ctx, *path, current, folder, out)
+	case "answer":
+		if len(values) > 1 {
+			return errUsage
+		}
+		return answer(ctx, bufio.NewReader(in), out, current, folder, values)
+	case "catalog":
+		if len(values) != 0 {
+			return errUsage
+		}
+		return listCatalog(out, current)
 	case "tools":
 		if len(values) != 0 {
 			return errUsage
@@ -90,6 +105,11 @@ func run(ctx context.Context, arguments []string, in io.Reader, out io.Writer) e
 		}
 		_, err := showTool(out, folder, values[0])
 		return err
+	case "wait":
+		if len(values) == 0 {
+			return errUsage
+		}
+		return waitForTools(ctx, folder, values)
 	case "accept":
 		if len(values) == 0 {
 			return errUsage
@@ -99,20 +119,20 @@ func run(ctx context.Context, arguments []string, in io.Reader, out io.Writer) e
 		if len(values) != 1 {
 			return errUsage
 		}
-		if _, ok := current.Agents[values[0]]; !ok {
+		if _, ok := current.Agents[values[0]]; !ok && values[0] != settings.Owner {
 			return fmt.Errorf("the settings have no agent named %q", values[0])
 		}
-		key, err := folder.NewKey(values[0])
+		path, err := folder.NewKey(values[0])
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(out, key)
+		fmt.Fprintf(out, "The key is in %s\n", path)
 		return nil
 	case "call":
-		if len(values) > 2 {
+		if len(values) < 1 || len(values) > 3 {
 			return errUsage
 		}
-		return call(ctx, out, current.Listen, values)
+		return call(ctx, out, current, folder, values[0], values[1:])
 	default:
 		return errUsage
 	}
@@ -124,7 +144,21 @@ func serve(ctx context.Context, path string, current *settings.Settings, folder 
 		return err
 	}
 	defer release()
-	g, err := gateway.New(path, folder, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	if known, err := folder.HasKey(settings.Owner); err != nil {
+		return err
+	} else if !known {
+		if _, err := folder.NewKey(settings.Owner); err != nil {
+			return err
+		}
+	}
+	program, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if program, err = filepath.EvalSymlinks(program); err != nil {
+		return err
+	}
+	g, err := gateway.New(path, filepath.Dir(program), folder, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	if err != nil {
 		return err
 	}
@@ -149,6 +183,7 @@ func serve(ctx context.Context, path string, current *settings.Settings, folder 
 		return err
 	case <-ctx.Done():
 	}
+	g.StopWaiting()
 	stopping, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := web.Shutdown(stopping); err != nil {
@@ -156,6 +191,23 @@ func serve(ctx context.Context, path string, current *settings.Settings, folder 
 		return web.Close()
 	}
 	return nil
+}
+
+func listCatalog(out io.Writer, current *settings.Settings) error {
+	table := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(table, "SERVER\tON\tFROM\tDESCRIPTION")
+	for _, name := range slices.Sorted(maps.Keys(current.Known)) {
+		entry, on := current.Known[name], "no"
+		if _, ok := current.Servers[name]; ok {
+			on = "yes"
+		}
+		from := entry.Repository
+		if entry.Program != "" {
+			from = "this repository"
+		}
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", name, on, from, entry.Description)
+	}
+	return table.Flush()
 }
 
 func listTools(out io.Writer, current *settings.Settings, folder *state.Folder) error {
@@ -218,6 +270,30 @@ func hint(tool *mcp.Tool) string {
 	}
 }
 
+// waitForTools helps programs that start a gateway and use it right away.
+func waitForTools(ctx context.Context, folder *state.Folder, names []string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for {
+		found, err := folder.Found()
+		if err != nil {
+			return err
+		}
+		missing := slices.DeleteFunc(slices.Clone(names), func(name string) bool {
+			_, ok := found[name]
+			return ok
+		})
+		if len(missing) == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("no server offers %s", strings.Join(missing, ", "))
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
 // accept saves the same copy of a tool that it shows, so a server cannot change it in between.
 func accept(in *bufio.Reader, out io.Writer, folder *state.Folder, names []string) error {
 	for _, name := range names {
@@ -269,77 +345,6 @@ func printTool(out io.Writer, title string, tool state.Tool) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(out, "%s\n%s\n", title, clean(string(content)))
-	return err
-}
-
-// clean makes hidden characters visible. A server could use them to hide text from the owner.
-func clean(text string) string {
-	var result strings.Builder
-	for _, r := range text {
-		if r == '\n' || r == '\t' || unicode.IsGraphic(r) {
-			result.WriteRune(r)
-		} else {
-			fmt.Fprintf(&result, "\\u%04x", r)
-		}
-	}
-	return result.String()
-}
-
-type withKey struct{ key string }
-
-func (w withKey) RoundTrip(request *http.Request) (*http.Response, error) {
-	request = request.Clone(request.Context())
-	request.Header.Set("Authorization", "Bearer "+w.key)
-	return http.DefaultTransport.RoundTrip(request)
-}
-
-func call(ctx context.Context, out io.Writer, address string, values []string) error {
-	key := os.Getenv("TOOL_GATEWAY_KEY")
-	if key == "" {
-		return errors.New("set TOOL_GATEWAY_KEY to the key of an agent")
-	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "tool-gateway-call", Version: "0.1.0"}, nil)
-	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:             "http://" + address + "/mcp",
-		HTTPClient:           &http.Client{Transport: withKey{key}},
-		DisableStandaloneSSE: true,
-	}, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = session.Close() }()
-	if len(values) == 0 {
-		for tool, err := range session.Tools(ctx, nil) {
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(out, "%s: %s\n", tool.Name, clean(tool.Description))
-		}
-		return nil
-	}
-	arguments := json.RawMessage("{}")
-	if len(values) == 2 {
-		arguments = json.RawMessage(values[1])
-		if !json.Valid(arguments) {
-			return errors.New("the arguments are not valid JSON")
-		}
-	}
-	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: values[0], Arguments: arguments})
-	if err != nil {
-		return err
-	}
-	var text strings.Builder
-	for _, content := range result.Content {
-		if part, ok := content.(*mcp.TextContent); ok {
-			text.WriteString(part.Text)
-		} else {
-			fmt.Fprintf(&text, "[%T]", content)
-		}
-	}
-	if result.IsError {
-		return errors.New(text.String())
-	}
-	_, err = fmt.Fprintln(out, clean(text.String()))
+	_, err = fmt.Fprintf(out, "%s\n%s\n", title, gateway.Visible(string(content)))
 	return err
 }
