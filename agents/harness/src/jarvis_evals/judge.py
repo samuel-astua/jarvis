@@ -6,6 +6,7 @@ from statistics import median_low
 from pydantic import BaseModel, Field, ValidationError
 
 from jarvis_evals.checks import CheckResult, JudgeCheck, JudgeScoreCheck, Status, Transcript
+from jarvis_harness.compaction import Budget
 from jarvis_harness.messages import (
     AssistantMessage,
     Message,
@@ -92,8 +93,9 @@ class Judge:
             UserMessage(content=task),
         ]
         reply = ""
+        most = Budget(self._model.limits()).reply
         for _ in range(ATTEMPTS):
-            message = self._model.complete(messages, [tool]).message
+            message = self._model.complete(messages, [tool], max_tokens=most).message
             for reply in _candidates(message, name):
                 try:
                     return kind.model_validate_json(reply)

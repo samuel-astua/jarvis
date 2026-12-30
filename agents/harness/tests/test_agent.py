@@ -8,7 +8,7 @@ from fakes import FakeModel, answer, ask_tools, call
 from jarvis_harness.agent import Agent, RunLimits, StopReason
 from jarvis_harness.events import Event, EventType, MemoryStore
 from jarvis_harness.messages import ToolMessage, Usage, UserMessage
-from jarvis_harness.model import ModelError
+from jarvis_harness.model import ModelError, ModelLimits, request_size
 from jarvis_harness.tools import Tool, tool
 
 
@@ -118,13 +118,13 @@ def test_runs_without_a_context_are_separate() -> None:
 
 
 @pytest.mark.parametrize(
-    ("limit", "expected"),
-    [(5, "reached its limit of 5 tokens"), (4096, "no longer fits in the model")],
+    ("tokens", "expected"),
+    [(1000, "reached its limit of 1,000 tokens"), (5, "no longer fits in the model")],
 )
-def test_a_cut_off_answer_is_explained(limit: int, expected: str) -> None:
-    # Each fake reply uses 5 output tokens.
-    model = FakeModel(answer("Half an ans", "length"))
-    model.info = model.info.model_copy(update={"max_output_tokens": limit})
+def test_a_cut_off_answer_is_explained(tokens: int, expected: str) -> None:
+    usage = Usage(input_tokens=10, output_tokens=tokens)
+    model = FakeModel(answer("Half an ans", "length").model_copy(update={"usage": usage}))
+    model.server_limits = ModelLimits(context_tokens=4000)
     store = MemoryStore()
 
     response = make_agent(model, store=store).run("Hi")
@@ -168,7 +168,7 @@ class InterruptingStore(MemoryStore):
         super().write(event)
 
 
-OTHER_TESTS = (EventType.RUN_RESUMED, EventType.APPROVAL_NEEDED)
+OTHER_TESTS = (EventType.RUN_RESUMED, EventType.APPROVAL_NEEDED, EventType.CONTEXT_REDUCED)
 
 
 @pytest.mark.parametrize("type_", [t for t in EventType if t not in OTHER_TESTS])
@@ -216,7 +216,9 @@ def test_every_input_and_output_is_logged() -> None:
 
     data = [event.data for event in store.events]
     assert data[0]["input"] == "Go"
-    assert data[1]["messages"] == [m.model_dump(mode="json") for m in model.requests[0]]
+    assert data[1]["messages"] == 2
+    assert data[1]["context_tokens"] == 16_384
+    assert data[1]["max_tokens"] == model.max_tokens[0] == 4096
     assert data[1]["tools"] == [
         {
             "name": "ping",
@@ -231,7 +233,9 @@ def test_every_input_and_output_is_logged() -> None:
     ]
     assert data[3]["arguments"] == '{"x": 1}'
     assert data[4]["content"] == "pong 1"
-    assert data[5]["messages"] == [m.model_dump(mode="json") for m in model.requests[1]]
+    assert data[5]["messages"] == 4
+    assert data[5]["size"] == request_size(model.requests[1]) + int(str(data[5]["tools_size"]))
+    assert "tools" not in data[5]  # They did not change.
     assert data[7]["text"] == "Done"
 
 

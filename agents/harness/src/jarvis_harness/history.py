@@ -9,8 +9,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID, uuid5
 
-from jarvis_harness.context import Context
-from jarvis_harness.events import EVENT_VERSION, Event, EventType, StoreError
+from pydantic import JsonValue
+
+from jarvis_harness.context import Context, Reduction
+from jarvis_harness.events import READABLE_VERSIONS, Event, EventType, StoreError
 from jarvis_harness.messages import Record, ToolCall, ToolMessage, Usage, UserMessage
 from jarvis_harness.model import ModelResponse
 
@@ -30,6 +32,12 @@ class RunState:
     seconds: float = 0
     finish_reason: str = ""
     reply_tokens: int = 0
+    reply_limit: int = 0
+    request_size: int = 0
+    tools: JsonValue = None
+    tools_size: int = 0
+    summarized: int = 0
+    dropped: bool = False
     started_calls: set[str] = field(default_factory=set[str])
     waiting_for_owner: set[str] = field(default_factory=set[str])
     tools_problem: str = ""
@@ -82,14 +90,33 @@ class History:
         run.last_time = event.time
 
         match event.type:
+            case EventType.RUN_STARTED | EventType.RUN_RESUMED:
+                run.waiting_for_owner = set()  # The tools ask again if they still need it.
+                run.tools = None
+                self.context.meter.use_model(_model_name(event))
+            case EventType.CONTEXT_REDUCED:
+                reduction = Reduction.model_validate(event.data)
+                run.usage += reduction.usage
+                if summary := reduction.summary:
+                    if not self.context.summary_at(summary.first):
+                        run.summarized += summary.last - summary.first + 1
+                    run.dropped |= summary.is_empty
+                self.context.reduce(reduction)
             case EventType.MODEL_REQUESTED:
                 run.model_calls += 1
+                run.request_size = _number(event, "size")
+                run.tools_size = _number(event, "tools_size")
+                run.reply_limit = _number(event, "max_tokens")
+                run.tools = event.data.get("tools", run.tools)
                 run.tools_problem = str(event.data.get("tools_problem", ""))
             case EventType.MODEL_RESPONDED:
                 response = ModelResponse.model_validate(event.data)
                 run.usage += response.usage
                 run.finish_reason = response.finish_reason
                 run.reply_tokens = response.usage.output_tokens
+                self.context.meter.learn(
+                    run.request_size, run.tools_size, response.usage.input_tokens
+                )
                 run.started_calls, run.results = set(), {}
                 self.context.add(response.message)
             case EventType.TOOL_STARTED:
@@ -102,8 +129,6 @@ class History:
                 run.results[result.tool_call_id] = result
                 if not self.waiting_calls:
                     self._add_results(run)
-            case EventType.RUN_RESUMED:
-                run.waiting_for_owner = set()  # The tools ask again if they still need it.
             case EventType.RUN_FINISHED:
                 self._add_results(run)
                 self.run = None
@@ -119,6 +144,16 @@ class History:
                     tool_call_id=call.id, name=call.name, content=CANCELLED, is_error=True
                 )
             )
+
+
+def _number(event: Event, name: str) -> int:
+    value = event.data.get(name)
+    return value if isinstance(value, int) else 0  # Older versions did not save it.
+
+
+def _model_name(event: Event) -> str:
+    model = event.data.get("model")
+    return str(model.get("name")) if isinstance(model, dict) else ""
 
 
 def restore(events: Sequence[Event]) -> History:
@@ -141,7 +176,7 @@ class ChatSummary(Record):
 
 
 def _check_version(events: Sequence[Event]) -> None:
-    if any(event.version != EVENT_VERSION for event in events):
+    if any(event.version not in READABLE_VERSIONS for event in events):
         raise StoreError(
             f"The chat {events[0].context_id} was saved by another version of the agent."
         )

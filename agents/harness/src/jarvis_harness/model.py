@@ -1,5 +1,6 @@
 """Connections to language models."""
 
+import json
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -15,12 +16,23 @@ class ModelError(Exception):
 
 
 class ModelInfo(Record):
-    """Describes a model: what it is called, where it runs and its limits."""
+    """Describes a model: what it is called, where it runs and what the user set for it.
+
+    `context_tokens` makes the context smaller than the server allows. A server that does not say
+    how much it allows needs it.
+    """
 
     name: str
     base_url: str
-    max_output_tokens: int = Field(default=4096, gt=0)
+    context_tokens: int | None = Field(default=None, gt=0)
     timeout_seconds: float = Field(default=300, gt=0)
+
+
+class ModelLimits(Record):
+    """What the model can do now. This can change when the server restarts."""
+
+    context_tokens: int = Field(gt=0)
+    can_think: bool = False
 
 
 class ModelResponse(Record):
@@ -37,7 +49,20 @@ class Model(Protocol):
     @property
     def info(self) -> ModelInfo: ...
 
-    def complete(self, messages: Sequence[Message], tools: Sequence[Tool]) -> ModelResponse: ...
+    def limits(self) -> ModelLimits:
+        """Ask the server. Raise ModelError if the size of the context is not known."""
+        ...
+
+    def complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[Tool],
+        *,
+        max_tokens: int,
+        think: bool | None = None,
+    ) -> ModelResponse:
+        """Continue the conversation. Without `think`, the model does what it does by default."""
+        ...
 
 
 class ChatCompletionsModel:
@@ -53,12 +78,57 @@ class ChatCompletionsModel:
             trust_env=False,
         )
 
-    def complete(self, messages: Sequence[Message], tools: Sequence[Tool]) -> ModelResponse:
+    def limits(self) -> ModelLimits:
+        found = self._ollama_limits()
+        sizes = [size for size in (self.info.context_tokens, found.context_tokens) if size]
+        if not sizes:
+            raise ModelError(
+                f"The server does not say how large the context of {self.info.name} is. "
+                "Set it with --context."
+            )
+        return ModelLimits(context_tokens=min(sizes), can_think="thinking" in found.capabilities)
+
+    def _ollama_limits(self) -> _OllamaLimits:
+        """Ask Ollama. Another server does not know these addresses, so nothing is found."""
+        root = self._client.base_url.copy_with(path="/")
+        name = self.info.name
+        try:
+            # Ollama only knows the size once the model is loaded. This loads it.
+            loaded = self._client.post(root.join("api/generate"), json={"model": name})
+            if loaded.status_code == 404 and "model" in loaded.text:
+                raise ModelError(f"The model server does not have the model {name}.")
+            running = self._client.get(root.join("api/ps"))
+            about = self._client.post(root.join("api/show"), json={"model": name})
+        except httpx.HTTPError as error:
+            raise ModelError(
+                f"Cannot reach the model server at {self._client.base_url}: {error}"
+            ) from error
+        if not (loaded.is_success and running.is_success and about.is_success):
+            return _OllamaLimits()
+        try:
+            models = _OllamaRunning.model_validate_json(running.content).models
+            capabilities = _OllamaModel.model_validate_json(about.content).capabilities
+        except ValidationError:
+            return _OllamaLimits()
+        names = (name, f"{name}:latest")
+        size = next((model.context_length for model in models if model.name in names), 0)
+        return _OllamaLimits(context_tokens=size, capabilities=capabilities)
+
+    def complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[Tool],
+        *,
+        max_tokens: int,
+        think: bool | None = None,
+    ) -> ModelResponse:
         body: dict[str, object] = {
             "model": self.info.name,
             "messages": [_message_to_api(message) for message in messages],
-            "max_tokens": self.info.max_output_tokens,
+            "max_tokens": max_tokens,
         }
+        if think is False:
+            body["reasoning_effort"] = "none"
         if tools:
             body["tools"] = [_tool_to_api(tool) for tool in tools]
         try:
@@ -80,6 +150,12 @@ class ChatCompletionsModel:
             raise ModelError(f"The model server sent an unexpected reply: {error}") from error
 
 
+def request_size(messages: Sequence[Message], tools: Sequence[Tool] = ()) -> int:
+    """Return the bytes of what is sent to a model. The tokens depend on the model."""
+    parts = [*map(_message_to_api, messages), *map(_tool_to_api, tools)]
+    return sum(len(json.dumps(part, ensure_ascii=False).encode()) for part in parts)
+
+
 def _message_to_api(message: Message) -> dict[str, object]:
     if isinstance(message, ToolMessage):
         return {"role": "tool", "tool_call_id": message.tool_call_id, "content": message.content}
@@ -98,6 +174,24 @@ def _message_to_api(message: Message) -> dict[str, object]:
 
 def _tool_to_api(tool: Tool) -> dict[str, object]:
     return {"type": "function", "function": tool.describe()}
+
+
+class _OllamaLimits(BaseModel):
+    context_tokens: int = 0
+    capabilities: list[str] = Field(default_factory=list[str])
+
+
+class _OllamaLoaded(BaseModel):
+    name: str
+    context_length: int = 0
+
+
+class _OllamaRunning(BaseModel):
+    models: list[_OllamaLoaded]
+
+
+class _OllamaModel(BaseModel):
+    capabilities: list[str] = Field(default_factory=list[str])
 
 
 # The parts of the API reply that we use. Other fields are ignored.

@@ -24,6 +24,7 @@ Results are saved in `eval-results/`, which Git ignores.
 | File | What it tests |
 |---|---|
 | `basic.yaml` | The agent: 19 basic tasks |
+| `long-chats.yaml` | 3 chats that are longer than the context. Run it with `--context 4096` |
 | `judge.yaml` | The judge: prepared answers with a known verdict |
 
 ## Write an eval

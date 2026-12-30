@@ -4,6 +4,7 @@ The command line and the evals both use this, so the evals test the real agent.
 """
 
 from jarvis_harness.agent import NO_LIMITS, Agent, RunLimits
+from jarvis_harness.compaction import DEFAULT_SHARES, Shares
 from jarvis_harness.events import EventStore
 from jarvis_harness.model import Model
 from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS, Owner, ToolSource
@@ -23,6 +24,7 @@ def create_agent(
     owner: Owner | None = None,
     tool_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     limits: RunLimits = NO_LIMITS,
+    shares: Shares = DEFAULT_SHARES,
 ) -> Agent:
     return Agent(
         model,
@@ -32,4 +34,5 @@ def create_agent(
         tool_timeout_seconds=tool_timeout_seconds,
         limits=limits,
         owner=owner,
+        shares=shares,
     )
