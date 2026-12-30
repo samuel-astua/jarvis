@@ -30,6 +30,9 @@ func TestDefaults(t *testing.T) {
 	if s.Listen != "127.0.0.1:8700" || s.State != filepath.Join(s.Folder, "state") {
 		t.Errorf("got listen %q and state %q", s.Listen, s.State)
 	}
+	if len(s.Users) != 1 || s.Users[0] != "owner" {
+		t.Errorf("got users %v", s.Users)
+	}
 	if !s.Servers["time"].IsTrusted() || s.Servers["mail"].IsTrusted() {
 		t.Error("only the time server is trusted")
 	}
@@ -56,7 +59,10 @@ func TestMistakes(t *testing.T) {
 		"servers: {time: {}}\nagents: {jarvis: {time_get: yes}}":                    "not allow, ask or block",
 		"servers: {time: {}}\nagents: {jarvis: {tiem_get: allow}}":                  "no server named",
 		"servers: {time: {}}\nagents: {jarvis: {time_get: block, time_get: allow}}": "already defined",
-		"agents: {owner: {}}":                                                       "taken by you",
+		"agents: {owner: {}}":                                                       "belongs to a user",
+		"users: [sam]\nagents: {sam: {}}":                                           "belongs to a user",
+		"users: [Sam]":                                                              "small letters",
+		"users: [sam, sam]":                                                         "there twice",
 		"agents: {Jarvis: {}}":                                                      "small letters",
 	} {
 		if _, err := load(t, content); err == nil || !strings.Contains(err.Error(), want) {

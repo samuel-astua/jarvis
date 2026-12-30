@@ -99,7 +99,7 @@ func (f *Folder) Accept(name string, tool Tool) error {
 	})
 }
 
-// NewKey makes a new key for an agent or the owner and saves it in a file. An older one stops working.
+// NewKey makes a new key for an agent or a user and saves it in a file. An older one stops working.
 func (f *Folder) NewKey(name string) (path string, err error) {
 	path = f.KeyPath(name)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -112,16 +112,16 @@ func (f *Folder) NewKey(name string) (path string, err error) {
 	})
 }
 
-// KeyPath returns where the key of an agent or the owner is.
+// KeyPath returns where the key of an agent or a user is.
 func (f *Folder) KeyPath(name string) string { return f.file(filepath.Join(keysFolder, name+".key")) }
 
-// HasKey says whether an agent or the owner has a key.
+// HasKey says whether an agent or a user has a key.
 func (f *Folder) HasKey(name string) (bool, error) {
 	keys, err := read[map[string]string](f, keysFile)
 	return keys[name] != "", err
 }
 
-// KeyName returns whose key it is: the name of an agent, or the owner.
+// KeyName returns whose key it is: the name of an agent or a user.
 func (f *Folder) KeyName(key string) (string, bool) {
 	keys, err := read[map[string]string](f, keysFile)
 	if err != nil {
@@ -163,11 +163,12 @@ func (f *Folder) IsUntrusted(agent, chat string) (bool, error) {
 // Entry is one line of the log.
 type Entry struct {
 	Time         time.Time       `json:"time"`
-	Call         string          `json:"call"` // The same for all the lines about one call.
-	Agent        string          `json:"agent"`
+	Call         string          `json:"call,omitempty"` // The same for all the lines about one call.
+	User         string          `json:"user,omitempty"`
+	Agent        string          `json:"agent,omitempty"`
 	Chat         string          `json:"chat,omitempty"`
-	Tool         string          `json:"tool"`
-	Event        string          `json:"event"` // decision, answer or result
+	Tool         string          `json:"tool,omitempty"`
+	Event        string          `json:"event"` // decision, answer, result or preference
 	Arguments    json.RawMessage `json:"arguments,omitempty"`
 	Decision     string          `json:"decision,omitempty"` // allow, ask or block
 	Answer       string          `json:"answer,omitempty"`   // What the owner said.

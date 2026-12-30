@@ -6,7 +6,7 @@ import termios
 
 from jarvis_harness.gateway import Approvals, GatewayError
 
-QUESTION = "yes, no, or tell the agent what to do: "
+QUESTION = "yes, no, always, or tell the agent what to do: "
 
 
 class TerminalPrompt:

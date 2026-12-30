@@ -63,6 +63,7 @@ def postgres_url(postgres_server: str) -> str:
 
 @pytest.fixture
 def world() -> Generator[World]:
-    """Start a real tool gateway. The time is fixed and there is one note."""
-    with open_world(datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC), {"groceries.md": "Milk"}) as world:
+    """Start a real tool gateway. The time is fixed, and there are one note and two users."""
+    time = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    with open_world(time, {"groceries.md": "Milk"}, ["owner", "guest"]) as world:
         yield world

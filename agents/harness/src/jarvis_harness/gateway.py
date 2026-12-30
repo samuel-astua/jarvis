@@ -9,6 +9,7 @@ import time
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote
@@ -20,7 +21,7 @@ from jarvis_harness.messages import ToolCall
 from jarvis_harness.tools import Tool, ToolError, ToolRequest, ToolsUnavailableError
 
 AGENT = "jarvis"
-OWNER = "owner"
+DEFAULT_USER = "owner"
 DEFAULT_URL = "http://127.0.0.1:8700"
 RETRY_SECONDS = 5.0
 
@@ -42,6 +43,10 @@ class _Connection:
             limits=httpx.Limits(max_keepalive_connections=0),
             trust_env=False,
         )
+
+    @property
+    def has_key(self) -> bool:
+        return self._key_file.exists()
 
     def send(self, method: str, path: str, body: JsonValue = None) -> httpx.Response:
         try:
@@ -102,11 +107,13 @@ class _Result(BaseModel):
 
 
 class ToolGateway:
-    """All the tools that the gateway lets this agent use."""
+    """All the tools that the gateway lets this agent use, working for one user."""
 
-    def __init__(self, url: str, keys: Path) -> None:
+    def __init__(self, url: str, keys: Path, user: str = DEFAULT_USER) -> None:
         self._url = url
         self._connection = _Connection(url, keys / f"{AGENT}.key")
+        self._user = _Connection(url, keys / f"{user}.key")
+        self._claimed: set[str] = set()
 
     def tools(self) -> Sequence[Tool]:
         try:
@@ -127,10 +134,13 @@ class ToolGateway:
         approval, may_have_run = "", False
         give_up = time.monotonic() + RETRY_SECONDS
         while not request.cancelled.is_set():
+            sent = False
             try:
+                self._claim(request.chat_id)
+                sent = True
                 result = _Result.model_validate(self._ask("tools/call", params))
             except httpx.TransportError as error:
-                may_have_run = may_have_run or not isinstance(error, httpx.ConnectError)
+                may_have_run |= sent and not isinstance(error, httpx.ConnectError)
                 # A call that waits for the owner also waits for the gateway to come back.
                 if not approval and time.monotonic() >= give_up:
                     outcome = "may have run" if may_have_run else "did not run"
@@ -149,6 +159,13 @@ class ToolGateway:
                 params["_meta"]["jarvis/hold"] = True  # Now the gateway may take longer to answer.
                 request.needs_approval(approval)
         raise ToolError(f"{name} was cancelled.")
+
+    def _claim(self, chat_id: str) -> None:
+        """Tell the gateway whose chat this is, so it uses the preferences of that user."""
+        if chat_id in self._claimed or not self._user.has_key:
+            return  # Without a user, the gateway asks about every call that needs approval.
+        self._user.send("PUT", f"/chats/{AGENT}/{quote(chat_id, safe='')}")
+        self._claimed.add(chat_id)
 
     def withdraw(self, request_id: str) -> None:
         """Take back a call that waits. If this fails, nobody repeats the call, so it cannot run."""
@@ -205,23 +222,41 @@ class Approval(BaseModel):
     text: str
 
 
-class Approvals:
-    """Answers calls with the key of the owner. The model never gets this object or the key."""
+class Preferences(BaseModel):
+    """What a user approved in advance."""
 
-    def __init__(self, url: str, keys: Path) -> None:
-        self._connection = _Connection(url, keys / f"{OWNER}.key")
+    auto: bool
+    auto_until: datetime | None = None
+
+
+class Approvals:
+    """Acts with the key of a user. The model never gets this object or the key."""
+
+    def __init__(self, url: str, keys: Path, user: str = DEFAULT_USER) -> None:
+        self._connection = _Connection(url, keys / f"{user}.key")
 
     def get(self, id_: str) -> Approval:
-        return self._send("GET", id_)
+        return self._send(Approval, "GET", f"/approvals/{quote(id_, safe='')}")
 
     def answer(self, id_: str, text: str, via: str) -> Approval:
-        """Send what the owner said. Only the gateway decides what it means."""
-        return self._send("POST", id_, {"answer": text, "via": via})
+        """Send what the user said. Only the gateway decides what it means."""
+        body: JsonValue = {"answer": text, "via": via}
+        return self._send(Approval, "POST", f"/approvals/{quote(id_, safe='')}", body)
 
-    def _send(self, method: str, id_: str, body: JsonValue = None) -> Approval:
+    def preferences(self) -> Preferences:
+        return self._send(Preferences, "GET", "/preferences")
+
+    def set_auto(self, *, on: bool, for_seconds: int = 0) -> Preferences:
+        """Turn auto mode on or off. Without a time, it stays on until the user turns it off."""
+        body: JsonValue = {"on": on, "for_seconds": for_seconds}
+        return self._send(Preferences, "PUT", "/preferences/auto", body)
+
+    def _send[T: BaseModel](
+        self, kind: type[T], method: str, path: str, body: JsonValue = None
+    ) -> T:
         try:
-            response = self._connection.send(method, f"/approvals/{quote(id_, safe='')}", body)
-            return Approval.model_validate_json(response.content)
+            response = self._connection.send(method, path, body)
+            return kind.model_validate_json(response.content)
         except httpx.TransportError as error:
             raise GatewayError("The tool gateway cannot be reached.") from error
         except ValidationError as error:

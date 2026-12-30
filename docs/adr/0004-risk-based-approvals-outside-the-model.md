@@ -19,7 +19,7 @@ We will check every tool call in a permission gate that runs as a separate proce
 
 Once a run has read untrusted content, any action that sends or changes something needs approval.
 
-An approval covers one exact call and expires. The owner can approve in the web portal, the desktop app, on the phone or by voice. Every method works for every approval, including spending, unlocking and deleting. Before a voice approval, Jarvis says exactly what it is about to do.
+An approval covers one exact call and expires, unless the owner chooses to approve in advance (see ADR 10). The owner can approve in the web portal, the desktop app, on the phone or by voice. Every method works for every approval, including spending, unlocking and deleting. Before a voice approval, Jarvis says exactly what it is about to do.
 
 ## Considered alternatives
 
@@ -29,7 +29,7 @@ An approval covers one exact call and expires. The owner can approve in the web 
 
 ## Consequences
 
-- A misled model still cannot run a dangerous action alone.
+- A misled model still cannot run a dangerous action alone, unless the owner approved it in advance.
 - Every new tool needs a rule before it works.
 - If the gate is down, no tools run.
 - A cloned, recorded or overheard voice could approve any action. We accept this risk, and the audit log records how each approval was given.
