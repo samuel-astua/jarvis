@@ -15,6 +15,10 @@ servers:
   #   url: https://weather.example.com/mcp
   #   key_file: weather.key
 
+# The people who answer approvals. Each one has a key, their own auto mode and their own list of tools
+# that they always approve. The first one is used by default.
+users: [owner]
+
 agents:
   # The name of a tool is the name of its server, an underscore and its own name.
   # Each one is allow, ask or block. Without a rule, it is blocked.

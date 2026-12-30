@@ -5,7 +5,7 @@ import math
 import os
 import sys
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, nullcontext, suppress
 from importlib.metadata import version
 from pathlib import Path
 
@@ -17,10 +17,11 @@ from jarvis_harness.agent import (
     StopReason,
     UnknownOutcomeError,
 )
+from jarvis_harness.commands import describe_auto, run_command
 from jarvis_harness.context import Context
 from jarvis_harness.default_agent import create_agent
 from jarvis_harness.events import EventStore, FileStore, StoreError
-from jarvis_harness.gateway import DEFAULT_URL, Approvals, ToolGateway
+from jarvis_harness.gateway import DEFAULT_URL, DEFAULT_USER, Approvals, GatewayError, ToolGateway
 from jarvis_harness.history import ChatSummary, summarize
 from jarvis_harness.messages import ToolCall, format_messages
 from jarvis_harness.model import ChatCompletionsModel, Model, ModelInfo
@@ -53,6 +54,12 @@ def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
         default=DEFAULT_KEYS,
         metavar="FOLDER",
         help="folder with the keys for the tool gateway, default: %(default)s",
+    )
+    parser.add_argument(
+        "--user",
+        default=DEFAULT_USER,
+        metavar="NAME",
+        help="who you are for the tool gateway, default: %(default)s",
     )
     parser.add_argument("--logs", type=Path, default=Path("logs"), help="folder for the chats")
     parser.add_argument("--list", action="store_true", help="list the saved chats")
@@ -97,14 +104,19 @@ def _run(options: argparse.Namespace, store: EventStore, model: Model | None) ->
     if options.list:
         _show_chats(_saved_chats(store))
         return 0
+    user = Approvals(options.gateway, options.keys, options.user)
+    if options.question and (shown := run_command(options.question.strip(), user)):
+        print(shown)
+        return 0
     agent = create_agent(
         model or ChatCompletionsModel(ModelInfo(name=options.model, base_url=options.url)),
         store,
-        tools=ToolGateway(options.gateway, options.keys),
-        owner=TerminalPrompt(Approvals(options.gateway, options.keys)),
+        tools=ToolGateway(options.gateway, options.keys, options.user),
+        owner=TerminalPrompt(user),
         tool_timeout_seconds=options.tool_timeout,
         limits=RunLimits(seconds=options.max_seconds, tokens=options.max_tokens),
     )
+    _warn_about_auto_mode(user)
     context = None
     if options.resume:
         chat_id = options.resume
@@ -117,10 +129,17 @@ def _run(options: argparse.Namespace, store: EventStore, model: Model | None) ->
             _show(finished, show_steps=options.steps)
         context = agent.load(chat_id)
     if options.question is None:
-        return _chat(agent, context or agent.new_context(), show_steps=options.steps)
+        return _chat(agent, context or agent.new_context(), user, show_steps=options.steps)
     response = agent.run(options.question, context)
     _show(response, show_steps=options.steps)
     return 0 if response.stop_reason is StopReason.ANSWERED else 1
+
+
+def _warn_about_auto_mode(user: Approvals) -> None:
+    with suppress(GatewayError):  # Then no tool can run either, and the agent says so.
+        preferences = user.preferences()
+        if preferences.auto:
+            print(describe_auto(preferences), file=sys.stderr)
 
 
 def _saved_chats(store: EventStore) -> list[ChatSummary]:
@@ -166,15 +185,17 @@ def _positive[T: (int, float)](kind: type[T]) -> Callable[[str], T]:
     return parse
 
 
-def _chat(agent: Agent, context: Context, *, show_steps: bool) -> int:
-    print("Type a message. Ctrl-C stops an answer, Ctrl-D leaves.")
+def _chat(agent: Agent, context: Context, user: Approvals, *, show_steps: bool) -> int:
+    print("Type a message. Ctrl-C stops an answer, Ctrl-D leaves, /auto shows auto mode.")
     while True:
         try:
             text = input("> ").strip()
         except EOFError, KeyboardInterrupt:
             print()
             return 0
-        if text:
+        if shown := run_command(text, user):
+            print(shown)
+        elif text:
             _show(agent.run(text, context), show_steps=show_steps)
 
 

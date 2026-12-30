@@ -40,14 +40,16 @@ const (
 
 // Request is one call. What was asked never changes.
 type Request struct {
-	Approval    string          `json:"approval"` // Short, so that the owner can type it.
+	Approval    string          `json:"approval"`       // Short, so that the owner can type it.
+	User        string          `json:"user,omitempty"` // Who answers. The chat belongs to them.
 	Agent       string          `json:"agent"`
 	ID          string          `json:"id"` // Chosen by the agent, and the same if it repeats the call.
 	Chat        string          `json:"chat"`
 	Tool        string          `json:"tool"`
 	Fingerprint string          `json:"fingerprint"` // Of the tool when the agent asked.
 	Arguments   json.RawMessage `json:"arguments"`
-	Reason      string          `json:"reason"` // Why it needs approval.
+	Reason      string          `json:"reason"`             // Why it needs approval.
+	MustAsk     bool            `json:"must_ask,omitempty"` // Nothing that was approved in advance counts.
 	Created     time.Time       `json:"created"`
 
 	Status   Status          `json:"status"`
@@ -194,7 +196,7 @@ var ErrNoRequest = errors.New("there is no such request")
 var ErrTooLate = errors.New("this request is already")
 
 // ErrNoAnswer means that the answer is empty.
-var ErrNoAnswer = errors.New("answer yes, no or something else to tell the agent")
+var ErrNoAnswer = errors.New("answer yes, no, always or something else to tell the agent")
 
 // Find returns a request by its approval ID.
 func (b *Book) Find(approval string) (Request, error) {
@@ -208,7 +210,10 @@ func (b *Book) Find(approval string) (Request, error) {
 	return *r, nil
 }
 
-// Answer applies what the owner said. Only "yes" and "y" approve. The first answer counts.
+// Always approves a call like "yes". The gateway also remembers it for later calls.
+const Always = "always"
+
+// Answer applies what the owner said. Only "yes", "y" and "always" approve. The first answer counts.
 func (b *Book) Answer(approval, answer string) (Request, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -226,6 +231,8 @@ func (b *Book) Answer(approval, answer string) (Request, error) {
 		return *r, ErrNoAnswer
 	case "y", "yes":
 		changed.Status = Approved
+	case Always:
+		changed.Status, changed.Answer = Approved, Always
 	case "n", "no":
 		changed.Status, changed.Answer = Rejected, "no"
 	default:

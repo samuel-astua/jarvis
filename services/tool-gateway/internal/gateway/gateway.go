@@ -43,12 +43,14 @@ type Gateway struct {
 	state        *state.Folder
 	requests     *requests.Book
 	servers      map[string]*server
+	users        []string
 	log          *slog.Logger
 	stopping     chan struct{}
 }
 
 // New prepares a gateway. The rules are read again for every request, so a change to them works at
-// once. A change to the servers needs a restart. `programs` is the folder with the basic servers.
+// once. A change to the servers or the users needs a restart. `programs` is the folder with the basic
+// servers.
 func New(settingsPath, programs string, folder *state.Folder, log *slog.Logger) (*Gateway, error) {
 	current, err := settings.Load(settingsPath)
 	if err != nil {
@@ -60,7 +62,8 @@ func New(settingsPath, programs string, folder *state.Folder, log *slog.Logger) 
 	}
 	g := &Gateway{
 		settingsPath: settingsPath, state: folder, requests: book, servers: map[string]*server{},
-		log: log, stopping: make(chan struct{}),
+		users: current.Users,
+		log:   log, stopping: make(chan struct{}),
 	}
 	for name, own := range current.Servers {
 		if own.KeyFile != "" {
@@ -176,6 +179,8 @@ type decision struct {
 	own     string  // The name that the server uses for the tool.
 	tool    state.Tool
 	trusted bool
+	mustAsk bool   // The level is ask, and nothing that was approved in advance counts.
+	advance string // The level is ask, but the user already gave the answer. This says how.
 }
 
 func blocked(reason string) decision { return decision{level: settings.Block, reason: reason} }
@@ -200,8 +205,9 @@ func (g *Gateway) decide(ctx context.Context, agent, chat, name string) decision
 	if !ok {
 		return blocked("there is no such tool")
 	}
-	level, reason := Decide(current.Agents[agent], accepted, name, tool)
-	if level == settings.Allow && !onlyReads(tool) {
+	d := decision{server: server, own: own, tool: tool, trusted: current.Servers[prefix].IsTrusted()}
+	d.level, d.reason = Decide(current.Agents[agent], accepted, name, tool)
+	if d.level == settings.Ask || (d.level == settings.Allow && !onlyReads(tool)) {
 		// Text that somebody else wrote may have told the model to do this.
 		untrusted, err := g.state.IsUntrusted(agent, chat)
 		if err != nil {
@@ -209,10 +215,13 @@ func (g *Gateway) decide(ctx context.Context, agent, chat, name string) decision
 			return blocked("the gateway cannot read its state")
 		}
 		if untrusted {
-			level, reason = settings.Ask, "this chat read text that somebody else wrote"
+			d.level, d.reason, d.mustAsk = settings.Ask, "this chat read text that somebody else wrote", true
 		}
 	}
-	return decision{level, reason, server, own, tool, current.Servers[prefix].IsTrusted()}
+	if d.level == settings.Ask && !d.mustAsk {
+		d.advance, _ = g.approvedInAdvance(agent, chat, name, tool.Fingerprint)
+	}
+	return d
 }
 
 func (g *Gateway) rules() (*settings.Settings, state.Tools, error) {
@@ -263,9 +272,17 @@ func (g *Gateway) callTool(ctx context.Context, agent string, params *mcp.CallTo
 		return refuse(call.Tool, d.reason)
 	}
 
-	call.Fingerprint, call.Reason, call.Status = d.tool.Fingerprint, d.reason, requests.Waiting
+	if call.User, err = g.state.ChatUser(agent, chat); err != nil {
+		g.log.Error("cannot read the users of the chats", "error", err)
+		return refuse(call.Tool, "the gateway cannot read its state")
+	}
+	if d.advance != "" {
+		d.level, d.reason = settings.Allow, d.advance
+	}
+	call.Fingerprint, call.Reason, call.MustAsk = d.tool.Fingerprint, d.reason, d.mustAsk
+	call.Status = requests.Waiting
 	if d.level == settings.Allow {
-		call.Status, call.Answered = requests.Approved, time.Now().UTC() // By the rule.
+		call.Status, call.Answered = requests.Approved, time.Now().UTC() // By the rule or in advance.
 	}
 	saved, added, err := g.requests.Add(call)
 	if err != nil {
@@ -278,6 +295,7 @@ func (g *Gateway) callTool(ctx context.Context, agent string, params *mcp.CallTo
 			return refuse(call.Tool, "the gateway cannot write its log")
 		}
 		if saved.Status == requests.Waiting {
+			g.approveWaiting(saved.User) // The user may have changed the preferences a moment ago.
 			g.log.Info("approval needed", "agent", agent, "tool", saved.Tool, "answer with", "tool-gateway answer "+saved.Approval)
 		}
 	}
@@ -361,7 +379,7 @@ func (g *Gateway) runApproved(ctx context.Context, r requests.Request) *mcp.Call
 		return nil
 	}
 	var result *mcp.CallToolResult
-	if r.Answer != "" && g.logDecision(r, settings.Allow, "approved by the owner") != nil {
+	if r.Answer != "" && g.logDecision(r, settings.Allow, "approved by the user") != nil {
 		result = refuse(r.Tool, "the gateway cannot write its log")
 	} else {
 		result = g.run(ctx, r, d)
@@ -422,7 +440,7 @@ func checkArguments(tool *mcp.Tool, arguments json.RawMessage) error {
 
 func newEntry(r requests.Request, event string) state.Entry {
 	return state.Entry{
-		Time: time.Now().UTC(), Call: r.Approval, Agent: r.Agent, Chat: r.Chat, Tool: r.Tool, Event: event,
+		Time: time.Now().UTC(), Call: r.Approval, User: r.User, Agent: r.Agent, Chat: r.Chat, Tool: r.Tool, Event: event,
 	}
 }
 

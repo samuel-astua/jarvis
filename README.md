@@ -80,6 +80,7 @@ and waits:
 | You type | What happens |
 |---|---|
 | `yes` or `y` | This call runs, once |
+| `always` | This call runs, and the agent never asks you about this tool again |
 | `no` or `n` | It does not run |
 | Anything else | It does not run, and the agent reads what you typed |
 
@@ -92,6 +93,42 @@ You can also answer in another terminal. The first answer counts:
 A call waits up to 24 hours, also if you restart the agent or the gateway. Continue an agent that
 stopped with `uv run agent --resume last`.
 
+### Fewer questions
+
+There are two ways to be asked less. Both are saved, and count in all your chats:
+
+- **`always`** covers one tool of one agent, with any arguments. If the tool changes, you are asked
+  again.
+- **Auto mode** approves every call that would ask you, for all agents. The agent says when it starts
+  that auto mode is on.
+
+In a chat, type `/auto on`, `/auto on 1h` or `/auto off`. The model does not see these commands and
+cannot use them. You can also use another terminal:
+
+```bash
+./bin/tool-gateway auto on 1h                       # without a time, it stays on until you turn it off
+./bin/tool-gateway auto off
+./bin/tool-gateway always                           # the tools you always approve
+./bin/tool-gateway forget jarvis notes_delete_note  # ask again
+```
+
+Blocked tools never run, and after untrusted text you are still asked (see [Tools](#tools)). With auto
+mode, a mistake of the model can delete something without a question, so prefer a time limit.
+
+### More than one user
+
+Add names to `users` in `tool-gateway.yaml` and restart the gateway. Each user has a key, their own
+auto mode and their own `always` list. A chat belongs to the user who started it, and only they can
+approve its calls. Without a name, you are `owner`:
+
+```bash
+uv run agent --user ana
+./bin/tool-gateway -user ana answer
+```
+
+This keeps preferences apart, but it is not a login: a user of this computer who can read the key files
+can act as any of these users.
+
 ## Tools
 
 ```bash
@@ -103,8 +140,9 @@ stopped with `uv run agent --resume last`.
   rule, a tool is blocked. Changes work at once.
 - **A tool that changes** is blocked until you accept it again.
 - **Untrusted text:** after a chat reads something that others can write, such as a web page, every
-  tool that changes or sends something needs your approval in that chat.
-- **The log** of all calls, with their arguments, is `services/tool-gateway/state/calls.jsonl`.
+  tool that changes or sends something needs your approval in that chat, also with auto mode or
+  `always`.
+- **The log** of all calls, with their arguments and why they ran, is `services/tool-gateway/state/calls.jsonl`.
   Git ignores it.
 
 ### Add a tool server

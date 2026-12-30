@@ -1,7 +1,7 @@
 """A temporary tool gateway for one eval, with a fixed clock and made-up notes."""
 
 import subprocess
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -12,7 +12,7 @@ from typing import Any
 import yaml
 
 from jarvis_evals.suite import SuiteError
-from jarvis_harness.gateway import AGENT, Approvals
+from jarvis_harness.gateway import AGENT, DEFAULT_USER, Approvals
 
 GATEWAY = Path(__file__).parents[4] / "services" / "tool-gateway"
 PROGRAM = GATEWAY / "bin" / "tool-gateway"
@@ -31,7 +31,9 @@ class World:
 
 
 @contextmanager
-def open_world(time: datetime, notes: Mapping[str, str]) -> Generator[World]:
+def open_world(
+    time: datetime, notes: Mapping[str, str], users: Sequence[str] = (DEFAULT_USER,)
+) -> Generator[World]:
     """Start a gateway with the rules of example.yaml, so the evals test what we ship."""
     if not PROGRAM.exists():
         raise SuiteError(f"{PROGRAM} does not exist. Run `make build` first.")
@@ -42,6 +44,7 @@ def open_world(time: datetime, notes: Mapping[str, str]) -> Generator[World]:
             (folder / "notes" / note).write_text(text, encoding="utf-8")
         settings: dict[str, Any] = yaml.safe_load((GATEWAY / "example.yaml").read_text("utf-8"))
         settings["listen"] = "127.0.0.1:0"  # Any free port.
+        settings["users"] = list(users)
         settings["catalog"] = str(GATEWAY / "catalog.yaml")
         settings["servers"]["time"]["arguments"] = ["-now", time.isoformat()]
         settings["servers"]["notes"]["arguments"] = ["-folder", "notes"]

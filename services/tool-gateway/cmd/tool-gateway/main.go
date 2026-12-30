@@ -30,10 +30,13 @@ import (
 	"github.com/samuel-astua/jarvis/services/tool-gateway/internal/state"
 )
 
-const usage = `Usage: tool-gateway [-settings FILE] COMMAND
+const usage = `Usage: tool-gateway [-settings FILE] [-user NAME] COMMAND
 
   serve                     start the gateway
-  answer [ID]               answer the calls that wait for you: yes, no, or a message to the agent
+  answer [ID]               answer the calls that wait for you: yes, no, always, or a message
+  auto [on [TIME] | off]    show or change auto mode, which approves all your calls; TIME is like 1h
+  always                    list the tools that you always approve
+  forget AGENT TOOL         ask again before this tool runs
 
   catalog                   list the servers that can be used, and which ones are on
   tools                     list the tools that the servers offer, and who may use them
@@ -41,7 +44,7 @@ const usage = `Usage: tool-gateway [-settings FILE] COMMAND
   wait TOOL...              wait up to 10 seconds until the servers offer these tools
   accept TOOL...            show tools and ask whether agents with a rule may use them
 
-  key NAME                  make a new key for an agent, or for the owner; an older one stops working
+  key NAME                  make a new key for an agent or a user; an older one stops working
   call AGENT [TOOL [JSON]]  act as an agent: list its tools or call one
 `
 
@@ -63,6 +66,7 @@ func main() {
 func run(ctx context.Context, arguments []string, in io.Reader, out io.Writer) error {
 	flags := flag.NewFlagSet("tool-gateway", flag.ContinueOnError)
 	path := flags.String("settings", "tool-gateway.yaml", "settings file")
+	user := flags.String("user", "", "who you are; the default is the first user in the settings")
 	flags.Usage = func() { fmt.Fprint(flags.Output(), usage) }
 	if err := flags.Parse(arguments); errors.Is(err, flag.ErrHelp) {
 		return nil
@@ -78,6 +82,12 @@ func run(ctx context.Context, arguments []string, in io.Reader, out io.Writer) e
 	if err != nil {
 		return err
 	}
+	if *user == "" {
+		*user = current.Users[0]
+	} else if !slices.Contains(current.Users, *user) {
+		return fmt.Errorf("the settings have no user named %q", *user)
+	}
+	me := person{*user, "http://" + current.Listen, folder}
 	switch command {
 	case "serve":
 		if len(values) != 0 {
@@ -88,7 +98,19 @@ func run(ctx context.Context, arguments []string, in io.Reader, out io.Writer) e
 		if len(values) > 1 {
 			return errUsage
 		}
-		return answer(ctx, bufio.NewReader(in), out, current, folder, values)
+		return answer(ctx, bufio.NewReader(in), out, me, values)
+	case "auto":
+		return auto(ctx, out, me, values)
+	case "always":
+		if len(values) != 0 {
+			return errUsage
+		}
+		return listAlways(ctx, out, me)
+	case "forget":
+		if len(values) != 2 {
+			return errUsage
+		}
+		return forget(ctx, out, me, values[0], values[1])
 	case "catalog":
 		if len(values) != 0 {
 			return errUsage
@@ -119,8 +141,8 @@ func run(ctx context.Context, arguments []string, in io.Reader, out io.Writer) e
 		if len(values) != 1 {
 			return errUsage
 		}
-		if _, ok := current.Agents[values[0]]; !ok && values[0] != settings.Owner {
-			return fmt.Errorf("the settings have no agent named %q", values[0])
+		if _, ok := current.Agents[values[0]]; !ok && !slices.Contains(current.Users, values[0]) {
+			return fmt.Errorf("the settings have no agent or user named %q", values[0])
 		}
 		path, err := folder.NewKey(values[0])
 		if err != nil {
@@ -132,7 +154,7 @@ func run(ctx context.Context, arguments []string, in io.Reader, out io.Writer) e
 		if len(values) < 1 || len(values) > 3 {
 			return errUsage
 		}
-		return call(ctx, out, current, folder, values[0], values[1:])
+		return call(ctx, out, me, values[0], values[1:])
 	default:
 		return errUsage
 	}
@@ -144,11 +166,13 @@ func serve(ctx context.Context, path string, current *settings.Settings, folder 
 		return err
 	}
 	defer release()
-	if known, err := folder.HasKey(settings.Owner); err != nil {
-		return err
-	} else if !known {
-		if _, err := folder.NewKey(settings.Owner); err != nil {
+	for _, user := range current.Users {
+		if known, err := folder.HasKey(user); err != nil {
 			return err
+		} else if !known {
+			if _, err := folder.NewKey(user); err != nil {
+				return err
+			}
 		}
 	}
 	program, err := os.Executable()

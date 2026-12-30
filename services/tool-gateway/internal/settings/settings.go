@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -70,6 +71,7 @@ type Settings struct {
 	State   string            `yaml:"state"`
 	Catalog string            `yaml:"catalog"`
 	Servers map[string]Server `yaml:"servers"`
+	Users   []string          `yaml:"users"` // The people who answer approvals.
 	Agents  map[string]Rules  `yaml:"agents"`
 
 	// Folder is where the file is. Relative paths in the file start there.
@@ -78,8 +80,8 @@ type Settings struct {
 	Known map[string]Entry `yaml:"-"`
 }
 
-// Owner is the name of the key that answers approvals. No agent can have it.
-const Owner = "owner"
+// DefaultUser is the only user if the settings have none.
+const DefaultUser = "owner"
 
 const defaultTimeoutSeconds = 60
 
@@ -103,6 +105,9 @@ func Load(path string) (*Settings, error) {
 	s.State, s.Catalog = s.Path(s.State), s.Path(s.Catalog)
 	if err := decode(s.Catalog, &s.Known); err != nil {
 		return nil, err
+	}
+	if len(s.Users) == 0 {
+		s.Users = []string{DefaultUser}
 	}
 	if err := checkCatalog(s.Known); err != nil {
 		return nil, fmt.Errorf("%s has mistakes:\n%w", s.Catalog, err)
@@ -199,12 +204,20 @@ func (s *Settings) check() error {
 			report("servers.%s: another computer needs https", name)
 		}
 	}
+	for i, user := range s.Users {
+		if !agentName.MatchString(user) {
+			report("users: the name %q may only have small letters, numbers and hyphens", user)
+		}
+		if slices.Contains(s.Users[:i], user) {
+			report("users: %q is there twice", user)
+		}
+	}
 	for agent, rules := range s.Agents {
 		if !agentName.MatchString(agent) {
 			report("agents: the name %q may only have small letters, numbers and hyphens", agent)
 		}
-		if agent == Owner {
-			report("agents: the name %q is taken by you", agent)
+		if slices.Contains(s.Users, agent) {
+			report("agents: the name %q belongs to a user", agent)
 		}
 		for tool, level := range rules {
 			if level != Allow && level != Ask && level != Block {

@@ -95,6 +95,7 @@ type fixture struct {
 }
 
 const testRules = `
+users: [owner, guest]
 agents:
   jarvis:
     test_echo: allow
