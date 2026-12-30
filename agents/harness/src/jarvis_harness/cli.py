@@ -46,6 +46,13 @@ def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
         "--url", default="http://127.0.0.1:11434/v1", help="model server, default: %(default)s"
     )
     parser.add_argument(
+        "--context",
+        type=_positive(int),
+        metavar="TOKENS",
+        help="use less context than the model server allows, or set it for a server that does not "
+        "say how much it allows. Ollama says it",
+    )
+    parser.add_argument(
         "--gateway", default=DEFAULT_URL, metavar="URL", help="tool gateway, default: %(default)s"
     )
     parser.add_argument(
@@ -108,8 +115,9 @@ def _run(options: argparse.Namespace, store: EventStore, model: Model | None) ->
     if options.question and (shown := run_command(options.question.strip(), user)):
         print(shown)
         return 0
+    info = ModelInfo(name=options.model, base_url=options.url, context_tokens=options.context)
     agent = create_agent(
-        model or ChatCompletionsModel(ModelInfo(name=options.model, base_url=options.url)),
+        model or ChatCompletionsModel(info),
         store,
         tools=ToolGateway(options.gateway, options.keys, options.user),
         owner=TerminalPrompt(user),
@@ -186,14 +194,14 @@ def _positive[T: (int, float)](kind: type[T]) -> Callable[[str], T]:
 
 
 def _chat(agent: Agent, context: Context, user: Approvals, *, show_steps: bool) -> int:
-    print("Type a message. Ctrl-C stops an answer, Ctrl-D leaves, /auto shows auto mode.")
+    print("Type a message. Ctrl-C stops an answer, Ctrl-D leaves. Commands: /auto, /context.")
     while True:
         try:
             text = input("> ").strip()
         except EOFError, KeyboardInterrupt:
             print()
             return 0
-        if shown := run_command(text, user):
+        if shown := run_command(text, user, lambda: agent.context_use(context)):
             print(shown)
         elif text:
             _show(agent.run(text, context), show_steps=show_steps)

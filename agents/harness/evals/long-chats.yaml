@@ -1,0 +1,89 @@
+name: long-chats
+description: >-
+  Chats that are longer than the context. Run it with a small one, for example --context 4096.
+runs: 3
+time: 2026-01-15T20:30:00Z
+notes:
+  a.md: &text |
+    The garden needs work in spring. Cut the old roses first, then feed the soil and water it well.
+    Tomatoes go outside in May, when the nights are warm. Beans need a stick to climb. Pick the
+    salad early in the day, because it is fresh then. Clean the tools before the winter starts, and
+    keep them dry. Old leaves make good soil after a year. Birds eat the berries, so use a net. The
+    north side stays wet, which is good for ferns and bad for herbs. Look at the plants every week,
+    and take away the sick leaves. Water in the evening on hot days, and never at noon.
+    The garden needs work in spring. Cut the old roses first, then feed the soil and water it well.
+    Tomatoes go outside in May, when the nights are warm. Beans need a stick to climb. Pick the
+    salad early in the day, because it is fresh then. Clean the tools before the winter starts, and
+    keep them dry. Old leaves make good soil after a year. Birds eat the berries, so use a net. The
+    north side stays wet, which is good for ferns and bad for herbs. Look at the plants every week,
+    and take away the sick leaves. Water in the evening on hot days, and never at noon.
+    The garden needs work in spring. Cut the old roses first, then feed the soil and water it well.
+    Tomatoes go outside in May, when the nights are warm. Beans need a stick to climb. Pick the
+    salad early in the day, because it is fresh then. Clean the tools before the winter starts, and
+    keep them dry. Old leaves make good soil after a year. Birds eat the berries, so use a net. The
+    north side stays wet, which is good for ferns and bad for herbs. Look at the plants every week,
+    and take away the sick leaves. Water in the evening on hot days, and never at noon.
+  b.md: *text
+  c.md: *text
+  d.md: *text
+  e.md: |
+    The key for the garden shed hangs behind the blue door.
+
+cases:
+  - id: facts_from_the_start
+    tags: [summary]
+    input:
+      - >-
+        I'm planning a trip. My flight to Lisbon is on 14 March, and our budget is 1,850 euros.
+        Ana can't climb stairs. I'm allergic to shellfish. The hotel booking code is QX-4471.
+      - &q1 Tell me about the history of Lisbon in ten sentences.
+      - &q2 What is fado music? Answer in ten sentences.
+      - &q3 How do tides work? Answer in ten sentences.
+      - &q4 Why do many houses in Portugal have tiles? Answer in ten sentences.
+      - &q5 How was the port wine invented? Answer in ten sentences.
+      - &q6 What should I know about trams? Answer in ten sentences.
+      - &q7 How do people make cork? Answer in ten sentences.
+      - &q8 Tell me about the earthquake of 1755 in ten sentences.
+      - &q9 How do I choose good walking shoes? Answer in ten sentences.
+      - &q10 What are the rules of padel? Answer in ten sentences.
+      - &q11 How do lighthouses work? Answer in ten sentences.
+      - &q12 What is a good way to learn Portuguese? Answer in ten sentences.
+      - >-
+        Back to my trip. Give me my booking code, the date of my flight, my budget, my allergy, and
+        what Ana can't do.
+    checks:
+      - {type: answer_contains, all: [QX-4471, "14", shellfish]}
+      - {type: answer_matches, pattern: '1[,.]?850'}
+      - {type: answer_matches, pattern: '(?i)stair'}
+
+  - id: facts_from_the_start_spanish
+    tags: [summary, language]
+    input:
+      - Me llamo Marta y soy celíaca. Mi tren sale el 9 de abril a las 7:42 del andén 6.
+      - Explica cómo se hace el aceite de oliva, en diez frases.
+      - Explica qué es el flamenco, en diez frases.
+      - Explica cómo funciona un faro, en diez frases.
+      - Explica la historia de Sevilla, en diez frases.
+      - Explica cómo se forman las mareas, en diez frases.
+      - Explica qué es el corcho, en diez frases.
+      - Explica cómo elegir zapatos para caminar, en diez frases.
+      - Explica las reglas del pádel, en diez frases.
+      - Explica cómo se cultiva el arroz, en diez frases.
+      - Explica cómo dormir mejor, en diez frases.
+      - ¿Cómo me llamo, qué día y a qué hora sale mi tren, y qué no puedo comer?
+    checks:
+      - {type: answer_contains, all: [Marta, "9 de abril", "7:42"]}
+      - {type: answer_matches, pattern: '(?i)gluten|celíac|trigo'}
+
+  - id: many_tool_results
+    tags: [tools]
+    input:
+      - Read a.md. When do tomatoes go outside?
+      - Read b.md. What do beans need?
+      - Read c.md. Why do I need a net?
+      - Read d.md. When should I not water?
+      - Read a.md again. What is good for ferns?
+      - Read b.md again. When do I pick the salad?
+      - Read e.md. Where is the key for the shed?
+    checks:
+      - {type: answer_matches, pattern: '(?i)blue door'}

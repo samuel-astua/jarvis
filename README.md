@@ -44,6 +44,9 @@ ollama pull lfm3:1.7b
 OLLAMA_CONTEXT_LENGTH=16384 ollama serve
 ```
 
+This gives the model a context of 16,384 tokens. The agent asks Ollama for the size, so any other size
+works too.
+
 **2. The tool gateway.** The first time, prepare it:
 
 ```bash
@@ -156,6 +159,22 @@ its own repository and runs on its own. The gateway reaches it over HTTPS:
 
 The server must support the MCP "Streamable HTTP" transport, which streams with SSE. The older
 transport that only uses SSE is not supported.
+
+## Long chats
+
+A model can only read a limited amount of text at once: its context. When a chat is nearly full, the
+agent makes space. It removes old tool results first, and then replaces the oldest messages with
+summaries. It keeps what you said word for word next to them, and drops that last. If it has to, it
+tells you.
+
+- All sizes follow the model that you use. You can continue a chat with another model, also a smaller
+  one.
+- In a chat, `/context` shows how full it is.
+- `--context 8000` uses less than the server allows, which can be faster. A server that does not say its
+  size, unlike Ollama, needs this option.
+- A message that is too long for the model is refused.
+
+The saved chat always has the complete messages. See [the decision](docs/adr/0011-long-chats.md).
 
 ## Limits and saved chats
 

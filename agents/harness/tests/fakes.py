@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 
 from jarvis_harness.messages import AssistantMessage, Message, ToolCall, Usage
-from jarvis_harness.model import ModelInfo, ModelResponse
+from jarvis_harness.model import ModelInfo, ModelLimits, ModelResponse
 from jarvis_harness.tools import Tool
 
 
@@ -12,11 +12,24 @@ class FakeModel:
 
     def __init__(self, *replies: ModelResponse | BaseException) -> None:
         self.info = ModelInfo(name="fake", base_url="http://fake")
+        self.server_limits = ModelLimits(context_tokens=16_384)
         self.requests: list[tuple[Message, ...]] = []
+        self.max_tokens: list[int] = []
         self._replies = list(replies)
 
-    def complete(self, messages: Sequence[Message], tools: Sequence[Tool]) -> ModelResponse:
+    def limits(self) -> ModelLimits:
+        return self.server_limits
+
+    def complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[Tool],
+        *,
+        max_tokens: int,
+        think: bool | None = None,
+    ) -> ModelResponse:
         self.requests.append(tuple(messages))
+        self.max_tokens.append(max_tokens)
         reply = self._replies.pop(0)
         if isinstance(reply, BaseException):
             raise reply

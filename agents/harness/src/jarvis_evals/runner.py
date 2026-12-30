@@ -24,7 +24,7 @@ from jarvis_harness.default_agent import create_agent
 from jarvis_harness.events import MemoryStore
 from jarvis_harness.gateway import Approvals, ToolGateway
 from jarvis_harness.messages import AssistantMessage, Message, Usage, UserMessage
-from jarvis_harness.model import Model, ModelInfo, ModelResponse
+from jarvis_harness.model import Model, ModelInfo, ModelLimits, ModelResponse
 from jarvis_harness.tools import Tool
 
 
@@ -84,11 +84,21 @@ class _LimitedModel:
     def info(self) -> ModelInfo:
         return self._model.info
 
-    def complete(self, messages: Sequence[Message], tools: Sequence[Tool]) -> ModelResponse:
+    def limits(self) -> ModelLimits:
+        return self._model.limits()
+
+    def complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[Tool],
+        *,
+        max_tokens: int,
+        think: bool | None = None,
+    ) -> ModelResponse:
         if not self._calls_left:
             raise TooManyCallsError
         self._calls_left -= 1
-        return self._model.complete(messages, tools)
+        return self._model.complete(messages, tools, max_tokens=max_tokens, think=think)
 
 
 def run_suite(

@@ -21,7 +21,7 @@ from jarvis_harness.agent import (
 )
 from jarvis_harness.events import Event, EventStore, EventType, FileStore, MemoryStore, StoreError
 from jarvis_harness.messages import Message, ToolCall
-from jarvis_harness.model import ModelInfo, ModelResponse
+from jarvis_harness.model import ModelInfo, ModelLimits, ModelResponse, request_size
 from jarvis_harness.postgres import PostgresStore
 from jarvis_harness.tools import RequestId, Tool, tool
 
@@ -54,11 +54,23 @@ class RecordedModel:
         self._requests = [e.data for e in events if e.type is EventType.MODEL_REQUESTED]
         self._replies = [e.data for e in events if e.type is EventType.MODEL_RESPONDED]
 
-    def complete(self, messages: Sequence[Message], tools: Sequence[Tool]) -> ModelResponse:
+    def limits(self) -> ModelLimits:
+        return ModelLimits(context_tokens=16_384)
+
+    def complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[Tool],
+        *,
+        max_tokens: int,
+        think: bool | None = None,
+    ) -> ModelResponse:
         number = len(self._requests) - len(self._replies)
         self._replies, reply = self._replies[1:], self._replies[0]
-        assert self._requests[number]["messages"] == [m.model_dump(mode="json") for m in messages]
-        assert self._requests[number]["tools"] == [t.describe() for t in tools]
+        request = self._requests[number]
+        assert request["messages"] == len(messages)
+        assert request["size"] == request_size(messages, tools)
+        assert request["max_tokens"] == max_tokens
         return ModelResponse.model_validate(reply)
 
 

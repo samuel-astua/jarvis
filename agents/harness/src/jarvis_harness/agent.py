@@ -11,7 +11,8 @@ from uuid import uuid7
 
 from pydantic import Field, JsonValue
 
-from jarvis_harness.context import Context
+from jarvis_harness.compaction import DEFAULT_SHARES, Budget, Compactor, Shares
+from jarvis_harness.context import Context, Reduction, Summary
 from jarvis_harness.events import EVENT_VERSION, Event, EventStore, EventType, StoreError
 from jarvis_harness.history import History, RunState, restore
 from jarvis_harness.messages import (
@@ -22,7 +23,7 @@ from jarvis_harness.messages import (
     ToolMessage,
     Usage,
 )
-from jarvis_harness.model import Model, ModelError
+from jarvis_harness.model import Model, ModelError, ModelLimits, request_size
 from jarvis_harness.tools import (
     DEFAULT_TIMEOUT_SECONDS,
     Owner,
@@ -40,6 +41,7 @@ class StopReason(StrEnum):
     TIME_LIMIT = "time_limit"
     TOKEN_LIMIT = "token_limit"  # noqa: S105
     MODEL_FAILED = "model_failed"
+    TOO_LONG = "too_long"
 
 
 class RunLimits(Record):
@@ -59,7 +61,8 @@ NO_LIMITS = RunLimits()
 class AgentResponse(Record):
     """The result of one run, with every message it added to the context.
 
-    `notice` tells the user why an answer is incomplete, or that the tools did not work.
+    `notice` tells the user why an answer is incomplete, that the tools did not work or that older
+    messages were summarized.
     """
 
     run_id: str
@@ -78,6 +81,17 @@ class AgentResponse(Record):
             if message.role == "assistant"
             for call in message.tool_calls
         )
+
+
+class ContextUse(Record):
+    """How full the context of the model is. The number of tokens is an estimate."""
+
+    model: str
+    context_tokens: int
+    most_tokens: int
+    used_tokens: int
+    messages: int
+    summaries: int
 
 
 class AfterCrash(StrEnum):
@@ -120,12 +134,14 @@ class Agent:
         tool_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         limits: RunLimits = NO_LIMITS,
         owner: Owner | None = None,
+        shares: Shares = DEFAULT_SHARES,
     ) -> None:
         self._model = model
         self._store = store
         self._system_prompt = system_prompt
         self._toolbox = Toolbox(tools, tool_timeout_seconds, owner)
         self._limits = limits
+        self._shares = shares
 
     def new_context(self) -> Context:
         return Context(self._system_prompt)
@@ -172,8 +188,25 @@ class Agent:
             ]
             return self._start(history).resume(skipped)
 
+    def context_use(self, context: Context) -> ContextUse:
+        """Tell how full the context is. Raises ModelError if the server does not answer."""
+        budget = Budget(self._model.limits(), self._shares)
+        with suppress(ToolsUnavailableError):
+            self._toolbox.refresh()
+        size = request_size(context.sent, self._toolbox.tools)
+        context.meter.use_model(self._model.info.name)
+        summarized = [s for s in context.summaries if not s.is_empty]
+        return ContextUse(
+            model=self._model.info.name,
+            context_tokens=budget.context,
+            most_tokens=budget.most,
+            used_tokens=context.meter.tokens(size),
+            messages=sum(not context.summary_at(i) for i in range(1, len(context.messages))),
+            summaries=len(summarized),
+        )
+
     def _start(self, history: History) -> _Run:
-        return _Run(self._model, self._toolbox, self._store, self._limits, history)
+        return _Run(self._model, self._toolbox, self._store, self._limits, self._shares, history)
 
 
 class _Run:
@@ -185,12 +218,15 @@ class _Run:
         toolbox: Toolbox,
         store: EventStore,
         limits: RunLimits,
+        shares: Shares,
         history: History,
     ) -> None:
         self._model = model
         self._toolbox = toolbox
         self._store = store
         self._limits = limits
+        self._shares = shares
+        self._model_limits: ModelLimits | None = None
         self._history = history
         self._context = history.context
         self._id = history.run.run_id if history.run else str(uuid7())
@@ -239,7 +275,8 @@ class _Run:
                     reason, text = limit
                     return self._finish(text, reason)
                 try:
-                    self._call_model()
+                    if not self._call_model():
+                        return self._refuse()
                 except ModelError as error:
                     self._record(EventType.MODEL_FAILED, {"error": str(error)})
                     return self._finish(str(error), StopReason.MODEL_FAILED)
@@ -247,25 +284,69 @@ class _Run:
             self._withdraw()
             return self._finish("", StopReason.CANCELLED)
 
-    def _call_model(self) -> None:
-        messages, problem = self._context.messages, ""
+    def _call_model(self) -> bool:
+        """Get the next reply. Return False if the context is too long, even after making space."""
+        problem = ""
         try:
             self._toolbox.refresh()
         except ToolsUnavailableError as error:
             problem = f"No tools can be used right now. {error}"
+        tools = self._toolbox.tools
+        limits = self._model_limits = self._model_limits or self._model.limits()
+        budget = Budget(limits, self._shares)
+        if not self._make_space(limits, budget, tools):
+            return False
+
+        messages = self._context.sent
+        if problem:
             messages = _with_instructions(
                 messages, f"{problem} If the request needs a tool, tell the user this."
             )
-        tools = self._toolbox.tools
+        # The messages are not saved again: they follow from the events before this one.
+        size, tools_size = request_size(messages, tools), request_size((), tools)
         data: dict[str, JsonValue] = {
-            "messages": [message.model_dump(mode="json") for message in messages],
-            "tools": [tool.describe() for tool in tools],
+            "messages": len(messages),
+            "size": size,
+            "tools_size": tools_size,
+            "context_tokens": budget.context,
+            "max_tokens": budget.reply,
         }
+        described: JsonValue = [tool.describe() for tool in tools]
+        if described != self._state.tools:
+            data["tools"] = described
         if problem:
             data["tools_problem"] = problem
         self._record(EventType.MODEL_REQUESTED, data)
-        response = self._model.complete(messages, tools)
+        response = self._model.complete(messages, tools, max_tokens=budget.reply)
+        if self._context.meter.lost_tokens(size, tools_size, response.usage.input_tokens):
+            raise ModelError(
+                "The model server left out a part of the chat, so its answer cannot be trusted. "
+                "Set a smaller size with --context, or start a new chat."
+            )
         self._record(EventType.MODEL_RESPONDED, response.model_dump(mode="json"))
+        return True
+
+    def _make_space(self, limits: ModelLimits, budget: Budget, tools: Sequence[Tool]) -> bool:
+        """Make the context smaller if it is nearly full. Return whether it fits."""
+        compactor = Compactor(
+            self._model, limits, budget, self._context, tools, self._state.first_message
+        )
+        if compactor.is_needed:
+            while not compactor.is_enough and (step := compactor.next_step()):
+                self._record(EventType.CONTEXT_REDUCED, step.model_dump(mode="json"))
+        return compactor.fits
+
+    def _refuse(self) -> AgentResponse:
+        """End a run that cannot fit, and drop its messages so that the chat still works."""
+        last = len(self._context.messages) - 1
+        dropped = Reduction(summary=Summary(first=self._state.first_message, last=last))
+        self._record(EventType.CONTEXT_REDUCED, dropped.model_dump(mode="json"))
+        name = self._model.info.name
+        return self._finish(
+            f"This is too long for {name}, even without the older messages. "
+            "Send a shorter text or use a model with a larger context.",
+            StopReason.TOO_LONG,
+        )
 
     def _run_tools(self, calls: Sequence[ToolCall]) -> None:
         """Run the calls at the same time. Each start is saved first, and each result at once."""
@@ -306,8 +387,8 @@ class _Run:
 
     def _cut_off_notice(self) -> str:
         """Models report the same reason for both limits, so the token count tells them apart."""
-        limit = self._model.info.max_output_tokens
-        if self._state.reply_tokens >= limit:
+        limit = self._state.reply_limit
+        if limit and self._state.reply_tokens >= limit:
             return (
                 f"The answer was cut off because the model reached its limit of {limit:,} tokens "
                 "for one reply, which includes its reasoning."
@@ -316,6 +397,8 @@ class _Run:
 
     def _finish(self, text: str, reason: StopReason, notice: str = "") -> AgentResponse:
         state = self._state
+        if reason is not StopReason.TOO_LONG:
+            notice = " ".join(part for part in (notice, _space_notice(state)) if part)
         data: dict[str, JsonValue] = {
             "text": text,
             "stop_reason": reason.value,
@@ -358,6 +441,15 @@ class _Run:
         with _ctrl_c_waits():
             self._store.write(event)
             self._history.apply(event)
+
+
+def _space_notice(state: RunState) -> str:
+    parts: list[str] = []
+    if state.summarized:
+        parts.append(f"I summarized {state.summarized} older messages to make space.")
+    if state.dropped:
+        parts.append("The oldest part of this chat no longer fits. Consider a new chat.")
+    return " ".join(parts)
 
 
 def _with_instructions(messages: Sequence[Message], text: str) -> tuple[Message, ...]:

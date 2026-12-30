@@ -28,6 +28,9 @@ def main(
     run.add_argument("--runs", type=int, help="runs for each case, default: set by the suite")
     run.add_argument("--model", default="lfm3:1.7b", help="default: %(default)s")
     run.add_argument("--url", default="http://127.0.0.1:11434/v1", help="default: %(default)s")
+    run.add_argument(
+        "--context", type=int, metavar="TOKENS", help="use less context than the server allows"
+    )
     run.add_argument("--judge-model", help="default: same as --model")
     run.add_argument("--judge-url", help="default: same as --url")
     run.add_argument("--label", default="", help="a note to recognize this run later")
@@ -68,7 +71,9 @@ def _run(options: argparse.Namespace, model: Model | None, judge: Model | None) 
     if options.runs is not None and options.runs < 1:
         raise SuiteError("--runs must be at least 1.")
 
-    model = model or ChatCompletionsModel(ModelInfo(name=options.model, base_url=options.url))
+    model = model or ChatCompletionsModel(
+        ModelInfo(name=options.model, base_url=options.url, context_tokens=options.context)
+    )
     judge = judge or ChatCompletionsModel(
         ModelInfo(
             name=options.judge_model or options.model, base_url=options.judge_url or options.url
