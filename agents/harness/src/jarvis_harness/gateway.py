@@ -229,6 +229,10 @@ class Preferences(BaseModel):
     auto_until: datetime | None = None
 
 
+class _Chat(BaseModel):
+    untrusted: bool
+
+
 class Approvals:
     """Acts with the key of a user. The model never gets this object or the key."""
 
@@ -250,6 +254,13 @@ class Approvals:
         """Turn auto mode on or off. Without a time, it stays on until the user turns it off."""
         body: JsonValue = {"on": on, "for_seconds": for_seconds}
         return self._send(Preferences, "PUT", "/preferences/auto", body)
+
+    def is_untrusted(self, chat_id: str) -> bool:
+        """Whether a chat may have read text that others can write. If in doubt, yes."""
+        try:
+            return self._send(_Chat, "GET", f"/chats/{AGENT}/{quote(chat_id, safe='')}").untrusted
+        except GatewayError:
+            return True
 
     def _send[T: BaseModel](
         self, kind: type[T], method: str, path: str, body: JsonValue = None

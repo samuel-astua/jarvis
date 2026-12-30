@@ -1,14 +1,16 @@
 """Keeps the events of chats in Postgres, so that several programs and machines can share them."""
 
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from typing import Any, LiteralString, Self
 from uuid import UUID
 
 import psycopg
 from psycopg.types.json import Json
+from pydantic import ValidationError
 
 from jarvis_harness.events import Event, StoreError
+from jarvis_harness.memory import Memories
 
 # `data` is json and not jsonb, because jsonb refuses text with zero bytes, which a file can have.
 # Events can be added, or deleted with their chat, but never changed.
@@ -29,6 +31,10 @@ CREATE OR REPLACE FUNCTION refuse_event_change() RETURNS trigger LANGUAGE plpgsq
     $$ BEGIN RAISE EXCEPTION 'events cannot be changed'; END $$;
 CREATE OR REPLACE TRIGGER events_never_change BEFORE UPDATE ON events
     FOR EACH ROW EXECUTE FUNCTION refuse_event_change();
+CREATE TABLE IF NOT EXISTS memories (
+    user_name text PRIMARY KEY,
+    data json NOT NULL
+);
 """
 SCHEMA_LOCK = 5_102_026  # Any fixed number. Keeps two programs from creating the table at once.
 
@@ -96,6 +102,30 @@ class PostgresStore:
             if not self._connection.closed:
                 self._execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", key)
 
+    def read_memories(self, user: str) -> Memories:
+        rows = self._execute("SELECT data FROM memories WHERE user_name = %s", user)
+        try:
+            return Memories.model_validate(rows[0][0]) if rows else Memories()
+        except ValidationError as error:
+            raise StoreError(f"The memories of {user} cannot be read: {error}") from error
+
+    @contextmanager
+    def change_memories(self, user: str) -> Generator[Memories]:
+        try:
+            with self._connection.transaction():
+                lock = "SELECT pg_advisory_xact_lock(hashtextextended(%s, 1))"
+                self._execute(lock, user)
+                memories = self.read_memories(user)
+                yield memories
+                self._execute(
+                    "INSERT INTO memories (user_name, data) VALUES (%s, %s)"
+                    " ON CONFLICT (user_name) DO UPDATE SET data = EXCLUDED.data",
+                    user,
+                    Json(memories.model_dump(mode="json")),
+                )
+        except psycopg.Error as error:
+            raise StoreError(f"The database failed: {error}") from error
+
     def _connect(self) -> psycopg.Connection:
         try:
             connection = psycopg.connect(
@@ -116,6 +146,19 @@ class PostgresStore:
             return cursor.fetchall() if cursor.description else []
         except psycopg.Error as error:
             raise StoreError(f"The database failed: {error}") from error
+
+
+class PostgresMemories:
+    """Keeps the memories of each user in one row, through the connection of a PostgresStore."""
+
+    def __init__(self, store: PostgresStore) -> None:
+        self._store = store
+
+    def read(self, user: str) -> Memories:
+        return self._store.read_memories(user)
+
+    def change(self, user: str) -> AbstractContextManager[Memories]:
+        return self._store.change_memories(user)
 
 
 def _chat_uuid(context_id: str) -> UUID:

@@ -26,6 +26,30 @@ Results are saved in `eval-results/`, which Git ignores.
 | `basic.yaml` | The agent: 19 basic tasks |
 | `long-chats.yaml` | 3 chats that are longer than the context. Run it with `--context 4096` |
 | `judge.yaml` | The judge: prepared answers with a known verdict |
+| `memory.yaml` | The memory. It has its own command, see below |
+
+## Memory
+
+```bash
+uv run evals memory evals/memory.yaml                  # everything, about 15 minutes
+uv run evals memory evals/memory.yaml --part finding   # or noticing, or comparing
+uv run evals memory evals/memory.yaml --part noticing --chat wedding --pause 10
+```
+
+It prints each mistake and these scores. Results with `lfm3:1.7b` and `embeddinggemma-2:270m`:
+
+| Score | Result |
+|---|---|
+| Saved and right | 26 of 27, in two runs |
+| Needed and saved | 17 of 22, in two runs |
+| Kept empty: quick chats where nothing must be saved | 15 of 16, in two runs |
+| Found in the best 5 | 84 of 85 |
+| Compared: same, replaces or different | 24 of 24 |
+
+The model does not always give the same answer, so run it more than once before you compare.
+
+A chat has its own way to be written: `+` must be saved, `~` can be saved, `-` must not be saved. The
+questions to the model were chosen with the chats marked `tuning`, so only the others count.
 
 ## Write an eval
 

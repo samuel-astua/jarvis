@@ -16,7 +16,9 @@ from jarvis_harness.default_agent import create_agent
 from jarvis_harness.events import EventStore
 from jarvis_harness.model import Model, ModelError, ModelResponse
 
-SHIPPED = sorted((Path(__file__).parent.parent / "evals").glob("*.yaml"))
+SHIPPED = [
+    p for p in sorted((Path(__file__).parent.parent / "evals").glob("*.yaml")) if p.stem != "memory"
+]
 
 SUITE = """
 name: small

@@ -9,9 +9,11 @@ from pydantic import ValidationError
 
 from jarvis_evals.checks import Status
 from jarvis_evals.judge import Judge
+from jarvis_evals.memory import PARTS, load_memory_suite, run_memory_suite
 from jarvis_evals.report import Report, Trial, format_comparison, format_report, format_trial
 from jarvis_evals.runner import AgentTarget, run_suite
 from jarvis_evals.suite import SuiteError, load_suite
+from jarvis_harness.embeddings import DEFAULT_EMBEDDING_MODEL, ApiEmbedder
 from jarvis_harness.model import ChatCompletionsModel, Model, ModelInfo
 
 
@@ -41,11 +43,24 @@ def main(
     compare.add_argument("old", type=Path)
     compare.add_argument("new", type=Path)
 
+    memory = commands.add_parser("memory", help="measure what the agent remembers")
+    memory.add_argument("suite", type=Path, help="YAML file")
+    memory.add_argument("--part", action="append", choices=PARTS, help="run only this; repeatable")
+    memory.add_argument("--chat", action="append", default=[], help="use only this; repeatable")
+    memory.add_argument("--model", default="lfm3:1.7b", help="default: %(default)s")
+    memory.add_argument("--embedding-model", default=DEFAULT_EMBEDDING_MODEL, metavar="NAME")
+    memory.add_argument("--url", default="http://127.0.0.1:11434/v1", help="default: %(default)s")
+    memory.add_argument(
+        "--pause", type=float, default=0, metavar="SECONDS", help="wait between chats, to stay cool"
+    )
+
     options = parser.parse_args(argv)
     try:
         if options.command == "compare":
             print(format_comparison(_read_report(options.old), _read_report(options.new)))
             return 0
+        if options.command == "memory":
+            return _run_memory(options, model)
         return _run(options, model, judge)
     except SuiteError as error:
         print(error, file=sys.stderr)
@@ -94,6 +109,19 @@ def _run(options: argparse.Namespace, model: Model | None, judge: Model | None) 
     print(format_report(report))
     print(f"Saved: {report.save(options.results)}")
     return 1 if report.errors or report.score * 100 < options.min_score else 0
+
+
+def _run_memory(options: argparse.Namespace, model: Model | None) -> int:
+    scores = run_memory_suite(
+        load_memory_suite(options.suite),
+        model or ChatCompletionsModel(ModelInfo(name=options.model, base_url=options.url)),
+        ApiEmbedder(options.url, options.embedding_model),
+        options.part or PARTS,
+        options.chat,
+        options.pause,
+    )
+    print("\n".join(str(score) for score in scores))
+    return 0
 
 
 def _show_progress(trial: Trial) -> None:

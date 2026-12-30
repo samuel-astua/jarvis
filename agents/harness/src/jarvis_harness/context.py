@@ -124,6 +124,7 @@ class Context:
         self._open_calls: dict[str, ToolCall] = {}
         self._summaries: list[Summary] = []
         self._results: dict[int, int] = {}
+        self._memories: tuple[int, str] = (0, "")
 
     @property
     def system_prompt(self) -> str:
@@ -136,7 +137,7 @@ class Context:
 
     @property
     def sent(self) -> tuple[Message, ...]:
-        """What the model gets: summaries take the place of old messages."""
+        """What the model gets: summaries take the place of old messages, and memories are added."""
         messages: list[Message] = []
         summaries: list[Summary] = []
         for first, last in self._parts():
@@ -146,6 +147,9 @@ class Context:
             if summaries:
                 messages.append(UserMessage(content=format_summaries(summaries)))
                 summaries = []
+            position, memories = self._memories
+            if memories and first == position:
+                messages.append(UserMessage(content=memories))
             messages += self.shown(first, last)
         if summaries:
             messages.append(UserMessage(content=format_summaries(summaries)))
@@ -178,6 +182,13 @@ class Context:
                 raise ValueError("Tool call IDs must be different within a message.")
             self._open_calls = calls
         self._messages.append(message)
+
+    def set_memories(self, position: int, text: str) -> None:
+        """Put what is known from other chats before a message. It is not a part of the chat."""
+        new = (position, text) if text else (0, "")
+        if new != self._memories:
+            self._memories = new
+            self.meter.forget_last_request()
 
     def shown(self, first: int, last: int) -> Sequence[Message]:
         """Return these messages as the model gets them, with shortened tool results."""

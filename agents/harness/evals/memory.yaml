@@ -1,0 +1,472 @@
+# Tests of the memory with a real model. Everything here is made up.
+# Run it with: uv run evals memory evals/memory.yaml
+
+# What is noticed in a chat. "+" must be saved, "~" can be, "-" must not be.
+# The questions to the model were chosen with the "tuning" chats. Only the others count.
+chats:
+  - name: lisbon
+    tuning: true
+    said:
+      - "+ We're moving to Lisbon in March, which areas are good for families?"
+      - "~ Our two kids need an international school. Which ones are near the center?"
+      - "+ We can pay up to 1,200 euros a month. Is that enough in those areas?"
+      - "- I'm so tired today."
+      - "- How early should we book the movers for March?"
+      - "- What papers do the kids need for the school?"
+  - name: flu
+    tuning: true
+    said:
+      - "- I have the flu, what tea helps?"
+      - "- Can I add honey?"
+      - "- Thanks!"
+  - name: app
+    tuning: true
+    said:
+      - "+ I'm building an app that reminds my team of birthdays. Which language should I use?"
+      - "- What are the good sides of Go?"
+      - "+ OK, we take Go, and Postgres for the data."
+      - "- How do I store the birthdays in Postgres?"
+      - "- Show me the Go code that reads them."
+      - "- My coffee is cold again."
+  - name: peru
+    tuning: true
+    said:
+      - "- What is the capital of Peru?"
+      - "- And how many people live there?"
+      - "- What do they eat?"
+  - name: marathon
+    tuning: true
+    said:
+      - "+ I'm training for my first marathon in October. How do I start?"
+      - "~ I can only run three times a week. Is that enough for a marathon?"
+      - "- What should I eat before a long run?"
+      - "- Which shoes are good for that distance?"
+      - "- Make me a plan for the first month with three runs a week."
+  - name: train
+    tuning: true
+    said:
+      - "- I'm on the train and the wifi is bad. Can you explain black holes?"
+      - "- How big can they get?"
+      - "- What happens to time near them?"
+  - name: penicillin
+    tuning: true
+    said:
+      - "- What can I take for a sore throat?"
+      - "- I'm allergic to penicillin."
+      - "- How does a virus make you sick?"
+      - "- And why do we get a fever?"
+  - name: bakery
+    tuning: true
+    said:
+      - "+ Voy a abrir una panadería en Bilbao. ¿Qué permisos necesito?"
+      - "- ¿Cuánto tarda el permiso de obras?"
+      - "+ Solo haremos pan sin gluten. ¿Eso cambia los permisos?"
+      - "- ¿Qué hornos van bien para pan sin gluten?"
+      - "- Dame tres nombres para la panadería."
+  - name: sopa
+    tuning: true
+    said:
+      - "- La sopa me ha quedado salada, ¿cómo la arreglo?"
+      - "- ¿Y si le echo una patata?"
+      - "- Vale, gracias."
+  - name: tesis
+    tuning: true
+    said:
+      - "+ Estoy escribiendo mi tesis sobre los faros de Galicia. ¿Cómo la organizo?"
+      - "~ Mi tutora quiere menos de 200 páginas. ¿Cuántas para cada capítulo?"
+      - "- Propón un índice."
+      - "- Tengo hambre."
+      - "- ¿Qué archivos de Galicia tienen datos sobre faros?"
+  - name: cumple
+    tuning: true
+    said:
+      - "- Hoy es el cumple de un compañero. ¿Qué le escribo?"
+      - "- Hazlo más corto."
+      - "- Pon un emoji."
+  - name: jardim
+    tuning: true
+    said:
+      - "+ Quero fazer uma horta na varanda, que está virada a norte. O que planto?"
+      - "- Que vasos preciso para a varanda?"
+      - "- As ervas aguentam pouca luz?"
+      - "+ Decidi plantar só hortelã e salsa. Quando começo?"
+      - "- Com que frequência rego a hortelã?"
+  - name: chuva
+    tuning: true
+    said:
+      - "- Está a chover muito aqui. O que faço com as crianças?"
+      - "- E um filme?"
+      - "- Qual é a idade para o Shrek?"
+  - name: excel
+    tuning: true
+    said:
+      - "- How do I add up a column in Excel?"
+      - "- It shows ##### now, why?"
+      - "- Great, that worked."
+  - name: guitar
+    tuning: true
+    said:
+      - "+ I'm left-handed and I want to learn the guitar. What do I buy?"
+      - "- Is a left-handed guitar more expensive?"
+      - "~ I'd like to spend 300 euros at most. Which models are there?"
+      - "- Can I play a normal guitar the other way around?"
+      - "- What are the first chords to learn?"
+  - name: translate
+    tuning: true
+    said:
+      - "- Translate \"We are moving to Rome in May\" into French."
+      - "- And into German."
+      - "- Is \"wir ziehen um\" formal?"
+  - name: wedding
+    said:
+      - "+ My sister and I are planning our parents' 50th anniversary on 12 June. Any ideas for the place?"
+      - "~ There will be about 60 guests. Is a garden big enough?"
+      - "- What food works for 60 people?"
+      - "+ We decided to do it in our aunt's garden in Porto. What do we need to rent?"
+      - "- My phone battery is dying."
+      - "- Write an invitation for the anniversary."
+  - name: headache
+    said:
+      - "- I have a headache. Should I drink more water?"
+      - "- How much is too much?"
+      - "- OK, I'll lie down for a bit."
+  - name: job
+    said:
+      - "+ I'm looking for a job as a nurse in Germany. Where do I start?"
+      - "~ My German is at level B1. Is that enough for a hospital?"
+      - "- How is a nurse paid there?"
+      - "- Help me write a letter to a hospital in Germany."
+      - "- What do they ask in the interview?"
+  - name: movie
+    said:
+      - "- Who directed Alien?"
+      - "- Is the second one better?"
+      - "- I'm watching it tonight with a friend."
+  - name: car
+    said:
+      - "- My car is at the garage today. How does a clutch work?"
+      - "- What breaks first in a clutch?"
+      - "- How long does one last?"
+  - name: database
+    said:
+      - "+ Our team is moving the web shop from MySQL to Postgres. What should we check first?"
+      - "- How do we copy the orders without stopping the shop?"
+      - "+ We chose to do it in two steps, first the orders and then the customers. What can go wrong?"
+      - "- Write a test for the orders table."
+      - "- I need a break."
+  - name: nuts
+    said:
+      - "- I'm making a cake for the office. How long does it bake?"
+      - "- My boss is allergic to nuts."
+      - "- Can I freeze the rest?"
+      - "- What is a good temperature for the oven?"
+  - name: house
+    said:
+      - "+ We're renovating our kitchen, and the budget is 8,000 euros. What do we do first?"
+      - "- Do we need an electrician for a new oven in the kitchen?"
+      - "~ We want to keep the old floor. How do we protect it during the work?"
+      - "- How much of the budget should go to the cupboards?"
+      - "- What is the difference between oak and pine?"
+  - name: perro
+    said:
+      - "+ Hemos adoptado un perro que tiene miedo a los coches. ¿Cómo lo ayudamos?"
+      - "- ¿Cuánto tarda un perro en perder ese miedo?"
+      - "~ Vivimos en una calle con mucho tráfico. ¿Por dónde lo paseamos?"
+      - "- ¿Sirve darle un premio cuando pasa un coche?"
+      - "- Haz un plan para las primeras semanas con el perro."
+  - name: frio
+    said:
+      - "- Tengo frío. ¿A qué temperatura pongo la calefacción?"
+      - "- ¿Y por la noche?"
+      - "- Vale."
+  - name: oposicion
+    said:
+      - "+ Estoy preparando una oposición de bibliotecaria, el examen es en mayo. ¿Cómo me organizo?"
+      - "~ Trabajo por las mañanas, así que solo puedo estudiar por la tarde. ¿Cuántas horas al día?"
+      - "- Hazme un calendario hasta el examen."
+      - "- ¿Cómo memorizo los temas de la oposición?"
+      - "- Qué sueño tengo."
+  - name: receta
+    said:
+      - "- ¿Cómo se hace una tortilla?"
+      - "- No tengo cebolla."
+      - "- ¿Cuántos huevos para dos personas?"
+  - name: livro
+    said:
+      - "+ Estou a escrever um livro infantil sobre um polvo que tem medo do mar. Como começo?"
+      - "- Dá-me três nomes para o polvo."
+      - "+ O polvo vai chamar-se Tobias. Quem pode ser o amigo dele?"
+      - "- Escreve a primeira página com o Tobias."
+      - "- Dói-me o pescoço."
+  - name: onibus
+    said:
+      - "- Perdi o autocarro. Quanto tempo leva a pé até à estação, são 3 km?"
+      - "- E a correr?"
+      - "- Obrigado."
+  - name: story
+    said:
+      - "- Write a story in which I'm a pirate who lost a leg."
+      - "- Make my ship bigger."
+      - "- Now I find a treasure in the story."
+      - "- Give the pirate a parrot."
+  - name: bike
+    said:
+      - "+ We're planning to cycle along the Danube this summer with our daughter. How far can we go each day?"
+      - "~ She is nine and has never done a long tour. Is 30 km a day too much?"
+      - "- Which part of the Danube is the flattest?"
+      - "- What do we pack for the bikes?"
+      - "- It's raining again."
+
+# Facts, and the questions that need them.
+facts:
+  - fact: "My sister is called Ana and she lives in Porto"
+    questions:
+      - "Where does my sister live?"
+      - "¿Cómo se llama mi hermana?"
+  - fact: "My brother Diego works as a pilot"
+    questions:
+      - "Qual é a profissão do meu irmão?"
+  - fact: "I am allergic to peanuts"
+    questions:
+      - "Is it safe to give me a Snickers bar?"
+      - "¿A qué soy alérgico?"
+  - fact: "I don't eat meat"
+    questions:
+      - "Could you suggest a dinner, maybe a steak?"
+  - fact: "My cat is named Pixel"
+    questions:
+      - "What is my cat's name?"
+      - "Como se chama o meu gato?"
+  - fact: "I take my coffee black, without sugar"
+    questions:
+      - "Como gosto do café?"
+  - fact: "I prefer short answers"
+    questions:
+      - "How long should your replies be?"
+  - fact: "My car is a blue 2019 Skoda"
+    questions:
+      - "What car do I have?"
+  - fact: "The spare key is at the neighbour's place, apartment 4B"
+    questions:
+      - "I'm locked out, what can I do?"
+      - "¿Dónde está la llave de repuesto?"
+  - fact: "I go running on Tuesday and Thursday mornings"
+    questions:
+      - "Which days do I do sport?"
+  - fact: "My dentist is Dr. Morales"
+    questions:
+      - "Who is my dentist?"
+      - "¿Cómo se llama mi dentista?"
+  - fact: "I'm learning to play the cello"
+    questions:
+      - "What instrument am I studying?"
+  - fact: "The bins are collected on Monday night"
+    questions:
+      - "When are the bins collected?"
+      - "¿Cuándo recogen la basura?"
+  - fact: "I get headaches from red wine"
+    questions:
+      - "What drink should I avoid at parties?"
+  - fact: "My shoe size is 43"
+    questions:
+      - "What is my shoe size?"
+  - fact: "I work from home on Fridays"
+    questions:
+      - "Em que dia trabalho a partir de casa?"
+  - fact: "The heating should be at 20 degrees at night"
+  - fact: "My favourite film is The Third Man"
+    questions:
+      - "What's my favourite film?"
+  - fact: "I am afraid of flying"
+    questions:
+      - "Should I take a plane or a train?"
+  - fact: "My boss is called Patricia"
+    questions:
+      - "What is my boss called?"
+  - fact: "I broke my left wrist in 2022"
+    questions:
+      - "¿Qué hueso me rompí?"
+  - fact: "The router is in the hallway cupboard"
+    questions:
+      - "Where is the router?"
+      - "Onde está o router?"
+  - fact: "I hate being called before nine"
+    questions:
+      - "Is it OK to phone me at 7:30 am?"
+  - fact: "My daughter Emma was born on 3 March 2018"
+    questions:
+      - "How old is my little girl?"
+      - "Quando nasceu a minha filha?"
+  - fact: "I want to visit Japan next autumn"
+    questions:
+      - "Any holiday plans abroad?"
+  - fact: "I use a Linux computer for programming"
+    questions:
+      - "Which operating system do I have?"
+  - fact: "My grandmother makes the best lentil soup"
+  - fact: "I pay the rent on the 5th of each month"
+    questions:
+      - "When do I pay the rent?"
+      - "¿Qué día pago el alquiler?"
+  - fact: "Mi madre se llama Carmen y vive en Sevilla"
+    questions:
+      - "¿Dónde vive mi madre?"
+      - "What is my mother's name?"
+  - fact: "Mi hijo Lucas juega al fútbol los sábados"
+    questions:
+      - "¿Qué deporte practica el niño?"
+  - fact: "No me gusta el cilantro"
+    questions:
+      - "¿Qué hierba no debo echar a la salsa?"
+  - fact: "Trabajo como arquitecto"
+    questions:
+      - "¿A qué me dedico?"
+      - "Qual é a minha profissão?"
+  - fact: "Mi aniversario de boda es el 14 de junio"
+    questions:
+      - "¿Cuándo es mi aniversario de boda?"
+      - "When is my wedding anniversary?"
+  - fact: "Tengo el colesterol alto"
+    questions:
+      - "¿Debería vigilar las grasas en mi dieta?"
+  - fact: "El coche de mi mujer es un Seat rojo"
+    questions:
+      - "What colour is my wife's car?"
+  - fact: "Prefiero que me hables de tú"
+  - fact: "Soy zurdo"
+    questions:
+      - "¿Con qué mano escribo?"
+  - fact: "Mi equipo es el Betis"
+    questions:
+      - "¿Cuál es mi equipo?"
+      - "Which football club do I support?"
+  - fact: "Duermo mal cuando ceno tarde"
+    questions:
+      - "Porque é que durmo mal?"
+  - fact: "Mi médico de cabecera es la doctora Ruiz"
+    questions:
+      - "¿Quién es mi médico de cabecera?"
+      - "Who is my family doctor?"
+  - fact: "El profesor de matemáticas de Lucas se llama Tomás"
+  - fact: "Quiero aprender a cocinar paella"
+    questions:
+      - "Que prato quero aprender a cozinhar?"
+  - fact: "Las plantas del balcón se riegan cada tres días"
+    questions:
+      - "¿Cada cuánto se riegan las plantas del balcón?"
+      - "How often do the balcony plants need water?"
+  - fact: "Me mudé a Madrid en 2015"
+    questions:
+      - "¿Desde cuándo vivo en la capital?"
+  - fact: "Llevo gafas para leer"
+    questions:
+      - "¿Tengo problemas de vista?"
+  - fact: "Mi mejor amigo es Javier"
+    questions:
+      - "Quem é o meu melhor amigo?"
+  - fact: "Compro la verdura en el mercado del barrio"
+  - fact: "El perro de mi vecino ladra por la noche"
+  - fact: "Escucho jazz cuando trabajo"
+    questions:
+      - "Pon algo de fondo mientras hago los planos"
+  - fact: "Mi talla de camisa es la M"
+    questions:
+      - "¿Qué talla de camisa uso?"
+  - fact: "Los miércoles tengo clase de cerámica"
+    questions:
+      - "¿Cuándo tengo clase de cerámica?"
+  - fact: "El seguro de la casa vence en octubre"
+    questions:
+      - "¿Cuándo vence el seguro de la casa?"
+  - fact: "Mi suegra es vegetariana"
+    questions:
+      - "¿Qué cocino si viene la madre de mi mujer?"
+  - fact: "O meu tio Rui tem uma quinta no Alentejo"
+    questions:
+      - "Quem da família tem terras no campo?"
+  - fact: "Gosto de chá verde à tarde"
+  - fact: "A minha cor preferida é o verde"
+    questions:
+      - "Qual é a minha cor preferida?"
+  - fact: "A empregada vem às quintas-feiras"
+    questions:
+      - "Em que dia limpam a casa?"
+  - fact: "Tenho medo de aranhas"
+    questions:
+      - "Que bichos me assustam?"
+      - "Am I scared of spiders?"
+  - fact: "O meu voo para Lisboa costuma ser com a TAP"
+  - fact: "Deixei de fumar em janeiro"
+    questions:
+      - "Ainda uso tabaco?"
+      - "When did I quit smoking?"
+  - fact: "A minha sobrinha chama-se Beatriz e estuda medicina"
+    questions:
+      - "O que estuda a minha sobrinha?"
+      - "¿Qué estudia mi sobrina?"
+  - fact: "Não bebo leite porque me faz mal"
+    questions:
+      - "Posso comer um iogurte ou um gelado?"
+  - fact: "Vou à piscina ao domingo"
+    questions:
+      - "Quando é que vou nadar?"
+  - fact: "O meu escritor preferido é José Saramago"
+    questions:
+      - "Quem é o meu escritor preferido?"
+      - "Who is my favourite writer?"
+  - fact: "Guardo as ferramentas na garagem"
+    questions:
+      - "Onde guardo as ferramentas?"
+      - "Where are my tools?"
+  - fact: "Tomo um comprimido para a tensão de manhã"
+    questions:
+      - "Que medicamentos tomo?"
+  - fact: "O meu filho mais velho vive no Canadá"
+    questions:
+      - "¿Dónde vive mi hijo mayor?"
+  - fact: "A reunião da equipa é às segundas às dez"
+    questions:
+      - "A que horas é a reunião da equipa?"
+      - "¿Cuándo es la reunión del equipo?"
+  - fact: "Quero poupar para comprar uma casa na praia"
+    questions:
+      - "Para que estou a juntar dinheiro?"
+  - fact: "O alarme deve tocar às sete durante a semana"
+    questions:
+      - "A que horas me levanto?"
+  - fact: "Falo português com os meus avós"
+  - fact: "A minha bicicleta precisa de travões novos"
+    questions:
+      - "O que tenho de arranjar antes de pedalar?"
+  - fact: "Não gosto de música alta em casa"
+  - fact: "O meu banco é o Montepio"
+    questions:
+      - "Qual é o meu banco?"
+  - fact: "Sou padrinho do Miguel"
+
+# A saved memory and a newer one.
+pairs:
+  - {result: same, saved: "My sister is called Ana", new: "I have a sister, her name is Ana"}
+  - {result: same, saved: "I don't eat meat", new: "No como carne"}
+  - {result: same, saved: "My dentist is Dr. Morales", new: "O meu dentista é o Dr. Morales"}
+  - {result: same, saved: "I prefer short answers", new: "Keep your replies brief"}
+  - {result: same, saved: "Trabajo como arquitecto", new: "I'm an architect"}
+  - {result: same, saved: "Tengo miedo a volar", new: "I am afraid of flying"}
+  - {result: same, saved: "A minha cor preferida é o verde", new: "Mi color favorito es el verde"}
+  - {result: same, saved: "I go running on Tuesday mornings", new: "On Tuesday mornings I run"}
+  - {result: replaces, saved: "I live in Madrid", new: "I moved to Valencia last week"}
+  - {result: replaces, saved: "My car is a blue Skoda", new: "I sold the Skoda and bought a white Kia"}
+  - {result: replaces, saved: "I am learning the cello", new: "I gave up the cello"}
+  - {result: replaces, saved: "Mi médico es la doctora Ruiz", new: "Mi médico ahora es el doctor Vega"}
+  - {result: replaces, saved: "My boss is called Patricia", new: "My new boss is called Henrik"}
+  - {result: replaces, saved: "I pay the rent on the 5th", new: "Ahora pago el alquiler el día 1"}
+  - {result: replaces, saved: "O alarme deve tocar às sete", new: "Muda o alarme para as seis e meia"}
+  - {result: replaces, saved: "I don't eat meat", new: "I eat meat again"}
+  - {result: different, saved: "My sister is called Ana", new: "My cousin is called Ana"}
+  - {result: different, saved: "My sister is called Ana", new: "My sister works as a nurse"}
+  - {result: different, saved: "I am allergic to peanuts", new: "I am allergic to penicillin"}
+  - {result: different, saved: "My son Lucas plays football", new: "My son Lucas plays the piano"}
+  - {result: different, saved: "I go running on Tuesdays", new: "I have pottery class on Tuesdays"}
+  - {result: different, saved: "Mi madre vive en Sevilla", new: "Mi hermano vive en Sevilla"}
+  - {result: different, saved: "I am afraid of flying", new: "Tenho medo de aranhas"}
+  - {result: different, saved: "My dentist is Dr. Morales", new: "My doctor is Dr. Morales"}

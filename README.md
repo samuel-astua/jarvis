@@ -2,8 +2,8 @@
 
 A personal voice agent that runs on hardware at home, using local models.
 
-**Status:** early development. The agent answers typed questions, tells the time, and
-reads, creates and deletes notes.
+**Status:** early development. The agent answers typed questions, tells the time, reads,
+creates and deletes notes, and remembers what matters between chats.
 
 ## Goals
 
@@ -175,6 +175,37 @@ tells you.
 - A message that is too long for the model is refused.
 
 The saved chat always has the complete messages. See [the decision](docs/adr/0011-long-chats.md).
+
+## Memory
+
+The agent remembers things between chats, in your own words:
+
+- **You ask for it:** "Remember that I'm allergic to shellfish", "Recuerda que…" or "Lembra-te de que…".
+- **It matters in the chat:** when you work on something of your own, such as a move or an exam, the
+  agent saves what belongs to it. It does this when you pause for two minutes or leave, and tells you.
+  Remarks such as "I have the flu" are not saved.
+
+It uses a small embedding model to find memories in any language. Without it, it uses keywords:
+
+```bash
+ollama pull embeddinggemma-2:270m-q8_0-text
+```
+
+| In a chat, type | What happens |
+|---|---|
+| `/memories` | Lists your memories. `/memories all` also shows old ones |
+| `/remember I'm left-handed` | Saves this |
+| `/forget 3` | Deletes memory 3. The saved chats that mention it do not change |
+| `/correct 3 I'm right-handed` | Changes its words |
+| `/always 3` | Sends it to the model in every chat. `/always 3 off` stops this |
+| `/undo` | Takes back what was saved last by itself |
+
+If something may no longer be true, the agent asks you at the start of a chat. Until you answer, it does
+not use it. Passwords, PINs and card numbers are never saved, and neither is anything from a chat that
+read untrusted text, unless you ask.
+
+Memories are in `agents/harness/logs/memory/`, or in Postgres with your chats, for each user.
+`--no-memory` turns all of this off. See [the decision](docs/adr/0012-memory-between-chats.md).
 
 ## Limits and saved chats
 

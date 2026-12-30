@@ -33,6 +33,7 @@ class Shares(Record):
     target: float = Field(default=0.5, gt=0, le=1)  # ...until the context is this small.
     recent: float = Field(default=0.25, gt=0, lt=1)  # The newest messages, never summarized.
     summaries: float = Field(default=0.25, gt=0, lt=1)  # Above this, the oldest one gets shorter.
+    memories: float = Field(default=0.1, gt=0, lt=1)  # What the user said in other chats.
     block: float = Field(default=0.25, gt=0, lt=1)  # Messages for one summary...
     # ...but not more tokens than this. It is the only size that does not follow the context: a
     # larger context does not make a model better at summaries. With 6,800 tokens, lfm3:1.7b lost
@@ -55,6 +56,7 @@ class Budget:
         self.target = int(self.most * shares.target)
         self.recent = int(self.most * shares.recent)
         self.summaries = int(self.most * shares.summaries)
+        self.memories = int(self.most * shares.memories)
         self.block = min(int(self.most * shares.block), shares.longest_block)
         self.smallest_block = int(self.most * shares.smallest_block)
 

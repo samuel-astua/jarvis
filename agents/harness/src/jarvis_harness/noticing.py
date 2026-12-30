@@ -1,0 +1,195 @@
+"""Decides what is worth remembering in a chat. If in doubt, nothing is.
+
+The model answers small questions with one word. Code chooses the sentences, and they are never
+rewritten, because small models change facts when they write them again. In tests with lfm3:1.7b,
+other ways to ask gave far worse results; see evals/memory.yaml before you change a question.
+"""
+
+import re
+from collections.abc import Callable, Sequence
+
+from jarvis_harness.compaction import Budget
+from jarvis_harness.context import Meter
+from jarvis_harness.memory import SECRET
+from jarvis_harness.messages import Record, SystemMessage, UserMessage
+from jarvis_harness.model import Model
+from jarvis_harness.words import fold, split_sentences
+
+SMALLEST_CHAT = 3  # Messages of the user. In a shorter chat, nothing can build on anything.
+MOST_SENTENCES = 5  # For one chat, so that one mistake cannot fill the memory.
+LONGEST_TOPIC = 8  # Words.
+LONGEST_SENTENCE = 300  # Letters. Longer ones are usually pasted.
+
+KIND = """What is the user doing in this chat?
+
+A: They plan, build, prepare or look for something of their own that takes weeks or months. \
+Examples: moving house, a new job, an exam, an app, a trip, a renovation, learning to play an \
+instrument.
+B: Anything else. Examples: questions out of curiosity, health questions, a recipe, help with a \
+program, a translation, a story, a message for someone, a problem of today.
+
+Answer with one letter, A or B."""
+SIDE_REMARK = """You get the messages of a user from one chat, and then one of them again. Does \
+that one belong to the subject of the others, or is it a remark on the side? Examples of remarks \
+on the side: "I'm bored", "My train is late", "Está calor", "Que dia longo".
+
+Answer with one word: "belongs" or "side"."""
+TOPIC = """Name the plan or project of the user in 2 to 4 words, in the language of the user. \
+Examples: "move to Rome", "boda de Clara", "aplicação de receitas". Answer only with the name."""
+HOW_LONG = """How long does it usually take until something like this is finished?
+
+Answer with one word: "weeks", "months" or "years"."""
+COMPARE = """Compare a saved fact with a new one about the same user. Answer with one word:
+- same: both say the same, also if the language is different
+- replaces: the new one makes the saved one wrong or outdated
+- different: both can be true together"""
+
+DAYS = {"weeks": 14, "months": 60, "years": 180}
+
+_ABOUT_USER = re.compile(
+    r"\b(i|my|we|our|me|mi|mis|nos|soy|tengo|vivo|vivimos|voy|vamos|hemos|he|quiero|queremos|"
+    r"trabajo|estoy|estamos|nuestr\w+|haremos|necesito|meu|minha|meus|minhas|sou|tenho|temos|moro|"
+    r"quero|vou|decid\w+|eu|estou|noss\w+|chose|choose|take|vai|will)\b"
+)
+_CLEARLY_ABOUT_USER = re.compile(r"\b(i'm|we're|my|our|soy|estoy)\b")
+_QUESTION = re.compile(
+    r"^(how|what|which|is |are |can |do |does |who|when|where|why|and |como|que |cual|quien|cuando|"
+    r"donde|cuant|qual|quais|quem|quando|onde|quant|¿)"
+)
+_ORDER = re.compile(
+    r"^(make|write|show|give|help me|translate|dame|hazme|haz |hazlo|pon |propon|escribe|escreve|"
+    r"da-me|faz |mostra|resume)"
+)
+_WORK_ON_TEXT = re.compile(
+    r"\b(translate|summari[sz]e|proofread|rewrite|pretend|imagine|if i were|traduce|corrige|"
+    r"imagina|si yo|si fuera|si viviera|traduz|se eu fosse|how do i say|como se dice|"
+    r"como se diz)\b"
+)
+_QUOTED = re.compile(r'["\u201c\u201d«»]')
+_ASKED = re.compile(
+    r"^\W*(?:please,? |por favor,? )?"
+    r"(?:(?:remember|don't forget|do not forget|keep in mind)(?: that|:|,)?\s+"
+    r"(?=(?:i|i'm|i've|my|we|we're|our)\b)"
+    r"|(?:remember|don't forget|do not forget|keep in mind) that\s+"
+    r"|(?:recuerda|no olvides|ten en cuenta|apunta) que\s+"
+    r"|(?:lembra-te|nao te esquecas|nao esquecas|tem em conta|anota)(?: de)? que\s+)"
+)
+
+
+class Noticed(Record):
+    topic: str
+    sentences: tuple[str, ...]
+    days: int  # After this time, ask the user if it is still true.
+
+
+class Stopped(Exception):
+    """The user wants to go on, so the search ended early."""
+
+
+def asked_to_remember(text: str) -> str | None:
+    """Return what the user wants to save, if the text starts with "remember that" or similar."""
+    text = text.strip()
+    folded = fold(text)
+    match = _ASKED.match(folded)
+    if not match or text.endswith("?") or len(folded) != len(text):
+        return None
+    return text[match.end() :]
+
+
+def possible_facts(message: str) -> list[str]:
+    """Return the sentences that can say something about the user or their work."""
+    folded = fold(message)
+    if _QUOTED.search(message) or _WORK_ON_TEXT.search(folded) or SECRET.search(folded):
+        return []
+    return [s for s in split_sentences(message) if _is_possible_fact(s)]
+
+
+def _is_possible_fact(sentence: str) -> bool:
+    folded = fold(sentence)
+    is_question = _QUESTION.search(folded) and folded.endswith("?")
+    return (
+        len(sentence) <= LONGEST_SENTENCE
+        and _ABOUT_USER.search(folded) is not None
+        and not (is_question and not _CLEARLY_ABOUT_USER.search(folded))
+        and not _ORDER.search(folded)
+    )
+
+
+class Noticer:
+    """Asks the model about a chat. Between two questions it stops if `is_wanted` says no."""
+
+    def __init__(self, model: Model, is_wanted: Callable[[], bool] = lambda: True) -> None:
+        self._model = model
+        self._is_wanted = is_wanted
+
+    def notice(self, messages: Sequence[str], seen: int = 0) -> Noticed | None:
+        """Return what matters in a chat, from the messages of the user after the first `seen`."""
+        facts = [
+            (message, sentence)
+            for message in messages[seen:]
+            for sentence in possible_facts(message)
+        ]
+        if len(messages) < SMALLEST_CHAT or not facts:
+            return None
+        chat = self._fit(messages)
+        numbered = "\n".join(f"{number}. {text}" for number, text in enumerate(chat, 1))
+        everything = f"Messages of the user:\n{numbered}"
+        if not re.match(r"\W*a\b", self._ask(KIND, everything).casefold()):
+            return None
+        # In tests, a message with a question always belonged to the subject.
+        remarks = {
+            message
+            for message in dict.fromkeys(message for message, _ in facts)
+            if "?" not in message and self._is_side_remark(message, chat)
+        }
+        kept = [sentence for message, sentence in facts if message not in remarks]
+        if not kept:
+            return None
+        topic = _name(self._ask(TOPIC, everything))
+        length = self._ask(HOW_LONG, topic or kept[0]).casefold()
+        return Noticed(
+            topic=topic,
+            sentences=tuple(dict.fromkeys(kept))[:MOST_SENTENCES],
+            days=next((days for word, days in DAYS.items() if word in length), DAYS["months"]),
+        )
+
+    def compare(self, saved: str, new: str) -> str:
+        """Return "same", "replaces" or "different"."""
+        answer = self._ask(COMPARE, f"Saved: {saved}\nNew: {new}").casefold()
+        # An unclear answer changes nothing.
+        found = [word for word in ("same", "replaces", "different") if word in answer]
+        return found[0] if len(found) == 1 else "different"
+
+    def _is_side_remark(self, message: str, chat: Sequence[str]) -> bool:
+        listed = "\n".join(f"- {text}" for text in chat)
+        answer = self._ask(SIDE_REMARK, f"Messages:\n{listed}\n\nThe message: {message}")
+        return "side" in answer.casefold()
+
+    def _ask(self, question: str, text: str) -> str:
+        """Ask with thinking, which the model does by itself if it can. The answers need it."""
+        if not self._is_wanted():
+            raise Stopped
+        reply = self._model.complete(
+            [SystemMessage(content=question), UserMessage(content=text)],
+            (),
+            max_tokens=Budget(self._model.limits()).reply,
+        )
+        return reply.message.content.strip()
+
+    def _fit(self, messages: Sequence[str]) -> list[str]:
+        """Keep the newest messages that fit in half of the context, each one shortened."""
+        room = Meter().bytes(self._model.limits().context_tokens // 2)
+        kept: list[str] = []
+        for message in reversed(messages):
+            short = " ".join(message.split())[: 2 * LONGEST_SENTENCE]
+            room -= len(short.encode()) + 10
+            if room < 0:
+                break
+            kept.insert(0, short)
+        return kept
+
+
+def _name(answer: str) -> str:
+    """Return the answer if it is a name and not an explanation, which small models like to give."""
+    name = answer.strip(" .\"'*")
+    return name if len(name.split()) <= LONGEST_TOPIC and "\n" not in name else ""
