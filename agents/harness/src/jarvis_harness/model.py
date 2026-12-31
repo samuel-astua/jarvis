@@ -1,6 +1,7 @@
 """Connections to language models."""
 
 import json
+import time
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -9,6 +10,11 @@ from pydantic import BaseModel, Field, ValidationError
 
 from jarvis_harness.messages import AssistantMessage, Message, Record, ToolCall, ToolMessage, Usage
 from jarvis_harness.tools import Tool
+
+# The server is busy or restarts, which is often over in a moment. A request to a model changes
+# nothing, so it is safe to repeat. A timeout is not here, because the user already waited long.
+_TEMPORARY = (429, 502, 503)
+_WAITS = (1, 4)  # Seconds before the second and the third try.
 
 
 class ModelError(Exception):
@@ -135,7 +141,7 @@ class ChatCompletionsModel:
         if tools:
             body["tools"] = [_tool_to_api(tool) for tool in tools]
         try:
-            reply = self._client.post("chat/completions", json=body)
+            reply = self._ask(body)
             reply.raise_for_status()
             return _response_from_api(_ApiReply.model_validate_json(reply.content))
         except httpx.HTTPStatusError as error:
@@ -151,6 +157,15 @@ class ChatCompletionsModel:
             ) from error
         except ValidationError as error:
             raise ModelError(f"The model server sent an unexpected reply: {error}") from error
+
+    def _ask(self, body: dict[str, object]) -> httpx.Response:
+        """Send a request, and try again if the server only fails for a moment."""
+        for seconds in _WAITS:
+            reply = self._client.post("chat/completions", json=body)
+            if reply.status_code not in _TEMPORARY:
+                return reply
+            time.sleep(seconds)
+        return self._client.post("chat/completions", json=body)
 
 
 def request_size(messages: Sequence[Message], tools: Sequence[Tool] = ()) -> int:

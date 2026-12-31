@@ -17,7 +17,7 @@ from urllib.parse import quote
 import httpx
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
-from jarvis_harness.messages import ToolCall
+from jarvis_harness.messages import ToolCall, ToolKind
 from jarvis_harness.tools import Tool, ToolError, ToolRequest, ToolsUnavailableError
 
 AGENT = "jarvis"
@@ -195,6 +195,7 @@ class _GatewayTool:
     parameters: dict[str, JsonValue]
     timeout_seconds: float | None = None
     safe_to_repeat: bool = True  # The gateway recognizes a repeated call.
+    kind: ToolKind = "outside"  # Whatever the server says about itself.
 
     def describe(self) -> dict[str, JsonValue]:
         return {

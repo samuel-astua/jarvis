@@ -20,6 +20,7 @@ from jarvis_harness.memory import (
     MORE,
     MOST_FOUND,
     USED_KEYWORDS,
+    Found,
     Memories,
     MemoryBook,
     MemoryFiles,
@@ -27,8 +28,8 @@ from jarvis_harness.memory import (
     MemoryProblem,
     MemoryStore,
     Recalled,
-    make_search,
 )
+from jarvis_harness.memory_tools import make_search
 from jarvis_harness.model import ModelError, ModelLimits, ModelResponse
 from jarvis_harness.postgres import PostgresMemories, PostgresStore
 from jarvis_harness.tools import Tool, Toolbox, ToolsUnavailableError, tool
@@ -67,6 +68,10 @@ class WordEmbedder:
 
 def make_book(embedder: WordEmbedder | None = None, clock: Clock | None = None) -> MemoryBook:
     return MemoryBook(MemoryInMemory(), "owner", embedder, clock or Clock())
+
+
+def found(*texts: str) -> list[Found]:
+    return [Found(text=text) for text in texts]
 
 
 @pytest.fixture(params=["files", "postgres"])
@@ -219,7 +224,7 @@ def test_a_memory_is_still_used_after_its_last_day() -> None:
 def test_a_noticed_memory_is_not_used_until_the_user_says_it_is_still_true() -> None:
     clock = Clock()
     book = make_book(clock=clock)
-    book.notice(["We are looking for a flat"], "flat", "chat", 14)
+    book.notice(found("We are looking for a flat"), "flat", "chat", 14)
 
     clock.today += timedelta(days=13)
     assert book.active()
@@ -242,7 +247,7 @@ def test_a_noticed_memory_is_not_used_until_the_user_says_it_is_still_true() -> 
 def test_what_the_user_says_is_over_is_not_used_but_stays_in_the_history() -> None:
     clock = Clock()
     book = make_book(clock=clock)
-    book.notice(["We are looking for a flat"], "flat", "chat", 14)
+    book.notice(found("We are looking for a flat"), "flat", "chat", 14)
     clock.today += timedelta(days=14)
 
     book.no_longer_true(1)
@@ -258,7 +263,7 @@ def test_what_the_user_says_is_over_is_not_used_but_stays_in_the_history() -> No
 def test_a_memory_with_a_date_is_kept_without_a_question(text: str) -> None:
     clock = Clock()
     book = make_book(clock=clock)
-    book.notice([text], "move", "chat", 14)
+    book.notice(found(text), "move", "chat", 14)
 
     clock.today += timedelta(days=4000)
 
@@ -385,7 +390,7 @@ def test_forgetting_deletes_also_what_was_replaced() -> None:
 def test_undo_takes_back_only_what_the_agent_did_last() -> None:
     book = make_book()
     book.remember("I live in Rome")
-    book.notice(["We move to Oslo", "We pay 900"], "move", "chat", 60)
+    book.notice(found("We move to Oslo", "We pay 900"), "move", "chat", 60)
     book.replace(1, 2)
 
     last = book.undo()
@@ -409,7 +414,7 @@ def test_commands(owner: Approvals, monkeypatch: pytest.MonkeyPatch) -> None:
     assert run("/remember I'm in a cast until 10 February").startswith(
         "Remembered until 2027-02-10: I'm in a cast"
     )
-    book.notice(["We move to Lisbon in March"], "Move to Lisbon", "chat", 60)
+    book.notice(found("We move to Lisbon in March"), "Move to Lisbon", "chat", 60)
     listed = run("/memories")
     assert "Without a topic\n    1  I'm in a cast" in listed
     assert "Move to Lisbon\n    2  We move" in listed
@@ -422,7 +427,7 @@ def test_commands(owner: Approvals, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "Remembered" in run("/correct 2 We move to Porto")
     assert run("/undo") == "There is nothing to undo."  # The user chose these words.
     book.start_change()
-    book.notice(["We need boxes"], "Move", "chat", 60)
+    book.notice(found("We need boxes"), "Move", "chat", 60)
     assert run("/undo") == "Undone: 1 saved, 0 replaced."
     assert run("/undo") == "There is nothing to undo."
     assert run("/forget 1") == "Forgotten: I'm fine"
@@ -473,9 +478,6 @@ def test_memories_are_searched_once_for_each_request_with_the_message_before_it(
             searched.append(query)
             return Recalled(ids=(1,), text="[About the user]", notice="Slowly.")
 
-        def search(self, query: str) -> str:
-            raise AssertionError(query)
-
     ping = tool(lambda: "pong", name="ping", description="Ping")
     model = FakeModel(answer("a"), answer("b"), ask_tools(call("ping")), answer("c"))
     agent = Agent(model, MemoryEvents(), system_prompt="Be brief.", tools=[ping], memory=Spy())
@@ -495,15 +497,15 @@ def test_the_search_finds_what_was_left_out_and_what_was_true_before() -> None:
     book.remember("I work in Rome")
     book.remember("I work in Oslo")
     book.replace(31, 32)
-    book.notice(["We work on a boat"], "boat", "chat", 14)
+    book.notice(found("We work on a boat"), "boat", "chat", 14)
     clock.today += timedelta(days=14)
 
-    found = book.search("trabajo").split("\n")
+    lines = book.search("trabajo").split("\n")
 
-    assert found[0] == f"- I work in Rome ({book.read().items[31].day}, no longer true)"
-    assert "I work in Oslo" in found[1]
-    assert len(found) == MOST_FOUND
-    assert not any("boat" in line for line in found)  # The user must first say if it is true.
+    assert lines[0] == f"- I work in Rome ({book.read().items[31].day}, no longer true)"
+    assert "I work in Oslo" in lines[1]
+    assert len(lines) == MOST_FOUND
+    assert not any("boat" in line for line in lines)  # The user must first say if it is true.
     assert not any(memory.vector for memory in book.read().items.values())
 
 
@@ -524,9 +526,8 @@ def run_with_search(
     model = FakeModel(*replies)
     model.server_limits = ModelLimits(context_tokens=6000)
     events = MemoryEvents()
-    agent = Agent(
-        model, events, system_prompt="Be brief.", memory=book, can_search_memory=can_search
-    )
+    tools = [make_search(book.search)] if can_search else []
+    agent = Agent(model, events, system_prompt="Be brief.", memory=book, memory_tools=tools)
     agent.run("What is my dog called?")
     return model
 

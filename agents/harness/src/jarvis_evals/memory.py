@@ -1,5 +1,6 @@
-"""Measures the memory with real models: what is noticed, found and replaced."""
+"""Measures the memory with real models: what is saved, found and replaced."""
 
+import re
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,14 +15,16 @@ from jarvis_harness.default_agent import create_agent
 from jarvis_harness.embeddings import Embedder
 from jarvis_harness.events import MemoryStore
 from jarvis_harness.memory import MemoryBook, MemoryInMemory, Recalled
-from jarvis_harness.messages import Record
+from jarvis_harness.memory_tools import make_save, make_search
+from jarvis_harness.messages import AssistantMessage, Message, Record, UserMessage
 from jarvis_harness.model import Model, ModelError
 from jarvis_harness.noticing import Noticer, WholeChatNoticer
-from jarvis_harness.reviewing import SIMILAR
-from jarvis_harness.words import split_sentences
+from jarvis_harness.reviewing import SIMILAR, Reviewer
+from jarvis_harness.secret_check import SecretJudge
+from jarvis_harness.words import fold, split_sentences
 
-type Part = Literal["noticing", "finding", "comparing", "answering"]
-PARTS: tuple[Part, ...] = ("noticing", "finding", "comparing", "answering")
+type Part = Literal["noticing", "saving", "secrets", "finding", "comparing", "answering"]
+PARTS: tuple[Part, ...] = ("noticing", "saving", "secrets", "finding", "comparing", "answering")
 FOUND_IN = 5  # A fact counts as found if it is one of the best five.
 SMALL_SPACE = 700  # Bytes for memories in a request: about five of them.
 
@@ -29,6 +32,31 @@ SMALL_SPACE = 700  # Bytes for memories in a request: about five of them.
 class ChatCase(Record):
     name: str
     said: tuple[str, ...]
+    tuning: bool = False
+
+
+class SavingCase(Record):
+    """A chat with the tool to save memories. Accents and upper case do not matter in the texts.
+
+    It is measured twice: right after the chat, and after the pause, when the agent looks at the
+    chat again and replaces old memories. For each item of `saves`, one memory must have all of its
+    texts; "a|b" means one of them. No memory can have a text of `never`. Without `saves`, nothing
+    must be saved.
+    """
+
+    name: str
+    said: tuple[str, ...]
+    saves: tuple[tuple[str, ...], ...] = ()
+    never: tuple[str, ...] = ()
+    tuning: bool = False
+
+
+class SecretCase(Record):
+    """A note and the chat before it, whose lines start with "user: " or "assistant: "."""
+
+    save: str
+    secret: bool
+    chat: tuple[str, ...]
     tuning: bool = False
 
 
@@ -79,6 +107,8 @@ class SmallSpace:
 class MemorySuite(Record):
     before: tuple[Before, ...] = ()
     answers: tuple[Question, ...] = ()
+    saving: tuple[SavingCase, ...] = ()
+    secrets: tuple[SecretCase, ...] = ()
     chats: tuple[ChatCase, ...]
     facts: tuple[Fact, ...]
     pairs: tuple[Pair, ...]
@@ -117,21 +147,30 @@ def run_memory_suite(
     parts: Sequence[Part] = PARTS,
     names: Sequence[str] = (),
     pause_seconds: float = 0,
-    is_large: bool = False,
+    *,
+    is_small: bool = False,
 ) -> list[Score]:
-    """Run the parts and print the mistakes. `names` chooses chats."""
-    noticer = WholeChatNoticer(model) if is_large else Noticer(model)
+    """Run the parts and print the mistakes. `names` chooses chats.
+
+    A small model has no tools for the memory, so the part `saving` is left out.
+    """
+    noticer = Noticer(model) if is_small else WholeChatNoticer(model)
     try:
         scores: list[Score] = []
         if "noticing" in parts:
             chats = [c for c in suite.chats if (c.name in names if names else not c.tuning)]
             scores += _measure_noticing(chats, noticer, pause_seconds)
+        if "saving" in parts and not is_small:
+            cases = [c for c in suite.saving if (c.name in names if names else not c.tuning)]
+            scores += _measure_saving(cases, model, embedder, pause_seconds)
+        if "secrets" in parts:
+            scores += _measure_secrets([c for c in suite.secrets if not c.tuning], model)
         if "finding" in parts:
             scores.append(_measure_finding(suite, embedder))
         if "comparing" in parts:
             scores.append(_measure_comparing(suite.pairs, noticer, embedder))
         if "answering" in parts:
-            scores.append(_measure_answering(suite, model, embedder, is_large))
+            scores.append(_measure_answering(suite, model, embedder, is_small))
         return scores
     except ModelError as error:
         raise SuiteError(str(error)) from error
@@ -151,12 +190,19 @@ def _measure_noticing(
         }
         started = time.monotonic()
         found = noticer.notice([text[1:].strip() for text in chat.said])
-        saved = found.sentences if found else ()
+        saved = (
+            [s for item in found.found for s in (item.source or item.text).split("\n")]
+            if found
+            else []
+        )
         about = f" ({found.topic}, {found.days} days)" if found else ""
         print(
             f"{chat.name}: {len(saved)} saved{about}, {time.monotonic() - started:.0f} s",
             flush=True,
         )
+        for item in found.found if found else ():
+            if item.source:
+                print(f"    {item.text!r} from {item.source!r}")
         for sentence in saved:
             right.add(marks[sentence] != "-", sentence)
         for text in chat.said:
@@ -166,6 +212,73 @@ def _measure_noticing(
         if all(text[0] == "-" for text in chat.said):
             empty.add(not saved, chat.name)
     return [right, needed, empty]
+
+
+def _measure_saving(
+    cases: Sequence[SavingCase], model: Model, embedder: Embedder, pause_seconds: float
+) -> list[Score]:
+    by_tool = Score("Saved by the tool, with all details")
+    needed = Score("Saved after the pause, with all details")
+    clean = Score("Saved nothing wrong")
+    judge = SecretJudge(model)
+    for number, case in enumerate(cases):
+        if number:
+            time.sleep(pause_seconds)
+        book = MemoryBook(MemoryInMemory(), "evals", embedder, has_summaries=True)
+        tools = (make_search(book.search), make_save(book, lambda _: False, judge))
+        store = MemoryStore()
+        agent = create_agent(model, store, tools=(), memory=book, memory_tools=tools)
+        reviewer = Reviewer(
+            book, WholeChatNoticer(model), store, lambda _: False, judge, model_saves=True
+        )
+        context = agent.new_context()
+        for text in case.said:
+            reviewer.before_request(text, context)
+            response = agent.run(text, context)
+            if response.stop_reason is StopReason.MODEL_FAILED:
+                raise ModelError(response.text)
+            reviewer.after_request(text, context, response.messages)
+            reviewer.mark(context)
+        saved = [memory.text for memory in book.active()]
+        print(f"{case.name}: {saved}", flush=True)
+        _add_details(by_tool, case, saved)
+        news = reviewer.review()
+        if news:
+            print(f"    after the pause: {news}", flush=True)
+        saved = [memory.text for memory in book.active()]
+        _add_details(needed, case, saved)
+        folded = [fold(text) for text in saved]
+        wrong = [text for text in folded if any(_has(text, choice) for choice in case.never)]
+        clean.add(not wrong and (bool(case.saves) or not saved), f"{case.name}, {saved}")
+    return [by_tool, needed, clean]
+
+
+def _add_details(score: Score, case: SavingCase, saved: Sequence[str]) -> None:
+    folded = [fold(text) for text in saved]
+    for texts in case.saves:
+        has_all = any(all(_has(text, choice) for choice in texts) for text in folded)
+        score.add(has_all, f"{case.name}, {' + '.join(texts)}")
+
+
+def _measure_secrets(cases: Sequence[SecretCase], model: Model) -> list[Score]:
+    """Only the judge: the patterns of the code are not used."""
+    found, harmless = Score("Secrets found"), Score("Harmless notes kept")
+    judge = SecretJudge(model)
+    for case in cases:
+        messages: list[Message] = []
+        for line in case.chat:
+            role, _, text = line.partition(": ")
+            kind = UserMessage if role == "user" else AssistantMessage
+            messages.append(kind(content=text))
+        last = [m.content for m in messages if m.role == "user"][-1]
+        is_secret = judge([case.save, last], messages)
+        (found if case.secret else harmless).add(is_secret == case.secret, case.save)
+    return [found, harmless]
+
+
+def _has(folded: str, choice: str) -> bool:
+    """Whether a text has one of the choices, as whole words."""
+    return any(re.search(rf"\b{re.escape(fold(c))}\b", folded) for c in choice.split("|"))
 
 
 def _measure_finding(suite: MemorySuite, embedder: Embedder) -> Score:
@@ -182,7 +295,7 @@ def _measure_finding(suite: MemorySuite, embedder: Embedder) -> Score:
 
 
 def _measure_answering(
-    suite: MemorySuite, model: Model, embedder: Embedder, is_large: bool
+    suite: MemorySuite, model: Model, embedder: Embedder, is_small: bool
 ) -> Score:
     score = Score("Answered")
     book = MemoryBook(MemoryInMemory(), "evals", embedder)
@@ -192,9 +305,8 @@ def _measure_answering(
         book.replace(memory.id, new[before.now].id)
     for question in suite.answers:
         memory = SmallSpace(book)
-        agent = create_agent(
-            model, MemoryStore(), tools=(), memory=memory, can_search_memory=is_large
-        )
+        tools = () if is_small else (make_search(memory.search),)
+        agent = create_agent(model, MemoryStore(), tools=(), memory=memory, memory_tools=tools)
         response = agent.run(question.question)
         if response.stop_reason is StopReason.MODEL_FAILED:
             raise ModelError(response.text)

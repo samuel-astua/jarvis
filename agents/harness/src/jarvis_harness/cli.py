@@ -26,18 +26,26 @@ from jarvis_harness.events import EventStore, FileStore, StoreError
 from jarvis_harness.gateway import DEFAULT_URL, DEFAULT_USER, Approvals, GatewayError, ToolGateway
 from jarvis_harness.history import ChatSummary, summarize
 from jarvis_harness.memory import MemoryBook, MemoryFiles, MemoryStore
+from jarvis_harness.memory_tools import make_save, make_search
 from jarvis_harness.messages import ToolCall, format_messages
-from jarvis_harness.model import ChatCompletionsModel, Model, ModelInfo
+from jarvis_harness.model import ChatCompletionsModel, Model
+from jarvis_harness.model_options import (
+    HELP,
+    LOCAL_URL,
+    ModelOptionsError,
+    add_model_options,
+    choose_model,
+)
 from jarvis_harness.noticing import Noticer, WholeChatNoticer
 from jarvis_harness.postgres import PostgresMemories, PostgresStore
 from jarvis_harness.prompt import TerminalPrompt
 from jarvis_harness.reviewing import Reviewer
+from jarvis_harness.secret_check import SecretJudge
 from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS, ToolsUnavailableError
 
 PAUSE_SECONDS = 120.0  # Then the agent looks for things to remember.
 MOST_QUESTIONS = 3  # About old memories, at the start of a chat.
 DATABASE_VARIABLE = "JARVIS_DATABASE_URL"
-KEY_VARIABLE = "JARVIS_MODEL_KEY"  # Never an option, which other programs could see.
 DEFAULT_KEYS = Path("../../services/tool-gateway/state/keys")
 
 
@@ -45,22 +53,11 @@ def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="agent",
         description="Talk to the agent.",
-        epilog=f"Chats are saved in files. To save them in Postgres, set {DATABASE_VARIABLE} "
-        "to its address, for example postgresql:///jarvis. "
-        f"If the model server needs a key, set {KEY_VARIABLE}.",
+        epilog=f"{HELP} Chats are saved in files. To save them in Postgres, set "
+        f"{DATABASE_VARIABLE} to its address, for example postgresql:///jarvis.",
     )
     parser.add_argument("question", nargs="?", help="leave it out to start a chat")
-    parser.add_argument("--model", default="lfm3:1.7b", help="default: %(default)s")
-    parser.add_argument(
-        "--url", default="http://127.0.0.1:11434/v1", help="model server, default: %(default)s"
-    )
-    parser.add_argument(
-        "--context",
-        type=_positive(int),
-        metavar="TOKENS",
-        help="use less context than the model server allows, or set it for a server that does not "
-        "say how much it allows. Ollama says it",
-    )
+    add_model_options(parser)
     parser.add_argument(
         "--gateway", default=DEFAULT_URL, metavar="URL", help="tool gateway, default: %(default)s"
     )
@@ -108,14 +105,9 @@ def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
     )
     parser.add_argument(
         "--embedding-url",
+        default=LOCAL_URL,
         metavar="URL",
-        help="server of the embedding model, default: the same as --url",
-    )
-    parser.add_argument(
-        "--large-model",
-        action="store_true",
-        help="for a model that is good with tools and long texts: it judges a whole chat at once "
-        "to find what to remember, and can search the memories",
+        help="server of the embedding model, default: %(default)s",
     )
     parser.add_argument("--steps", action="store_true", help="show every message of each run")
     parser.add_argument(
@@ -131,7 +123,7 @@ def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
                 else MemoryFiles(options.logs / "memory")
             )
             return _run(options, store, memories, model)
-    except (StoreError, UnknownOutcomeError, ToolsUnavailableError) as error:
+    except (ModelOptionsError, StoreError, UnknownOutcomeError, ToolsUnavailableError) as error:
         print(error, file=sys.stderr)
         return 2
 
@@ -148,20 +140,32 @@ def _run(
         _show_chats(_saved_chats(store))
         return 0
     user = Approvals(options.gateway, options.keys, options.user)
-    embedder = (
+    embedder = None if model else ApiEmbedder(options.embedding_url, options.embedding_model)
+    is_large = not options.small_model
+    book = (
         None
-        if model
-        else ApiEmbedder(options.embedding_url or options.url, options.embedding_model)
+        if options.no_memory
+        else MemoryBook(memories, options.user, embedder, has_summaries=is_large)
     )
-    book = None if options.no_memory else MemoryBook(memories, options.user, embedder)
     if options.question and (shown := run_command(options.question.strip(), user, memory=book)):
         print(shown)
         return 0
-    info = ModelInfo(name=options.model, base_url=options.url, context_tokens=options.context)
-    model = model or ChatCompletionsModel(info, key=os.environ.get(KEY_VARIABLE, ""))
-    noticer = WholeChatNoticer if options.large_model else Noticer
+    if model is None:
+        info, key = choose_model(options)
+        model = ChatCompletionsModel(info, key=key)
+    is_secret = SecretJudge(model)
+    memory_tools = [make_search(book.search)] if book and is_large else []
+    # Text from a pipe can be from anybody, so the model cannot save anything from it.
+    if book and is_large and sys.stdin.isatty():
+        memory_tools.append(make_save(book, user.is_untrusted, is_secret))
+    noticer = WholeChatNoticer if is_large else Noticer
     reviewer = book and Reviewer(
-        book, noticer(model, is_wanted=lambda: not _is_typing()), store, user.is_untrusted
+        book,
+        noticer(model, is_wanted=lambda: not _is_typing()),
+        store,
+        user.is_untrusted,
+        is_secret,
+        model_saves=is_large,
     )
     agent = create_agent(
         model,
@@ -171,7 +175,7 @@ def _run(
         tool_timeout_seconds=options.tool_timeout,
         limits=RunLimits(seconds=options.max_seconds, tokens=options.max_tokens),
         memory=book,
-        can_search_memory=options.large_model,
+        memory_tools=memory_tools,
     )
     _warn_about_auto_mode(user)
     context = None
@@ -189,10 +193,13 @@ def _run(
         chat = Chat(agent, context or agent.new_context(), user, book, reviewer, options.steps)
         return chat.run()
     context = context or agent.new_context()
-    if reviewer and (shown := reviewer.save_request(options.question, context.id)):
-        print(shown, file=sys.stderr)
+    for line in reviewer.before_request(options.question, context) if reviewer else []:
+        print(line, file=sys.stderr)
     response = agent.run(options.question, context)
     _show(response, show_steps=options.steps)
+    if reviewer:
+        for line in reviewer.after_request(options.question, context, response.messages):
+            print(line, file=sys.stderr)
     return 0 if response.stop_reason is StopReason.ANSWERED else 1
 
 
@@ -289,10 +296,13 @@ class Chat:
                 self._answer(text)
 
     def _answer(self, text: str) -> None:
-        if self._reviewer and (shown := self._reviewer.save_request(text, self._context.id)):
-            print(shown)
-        _show(self._agent.run(text, self._context), show_steps=self._show_steps)
+        for line in self._reviewer.before_request(text, self._context) if self._reviewer else []:
+            print(line)
+        response = self._agent.run(text, self._context)
+        _show(response, show_steps=self._show_steps)
         if self._reviewer:
+            for line in self._reviewer.after_request(text, self._context, response.messages):
+                print(line)
             self._reviewer.mark(self._context)
 
     def _read(self) -> str:

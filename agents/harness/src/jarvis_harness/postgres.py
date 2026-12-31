@@ -1,5 +1,6 @@
 """Keeps the events of chats in Postgres, so that several programs and machines can share them."""
 
+import threading
 from collections.abc import Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any, LiteralString, Self
@@ -50,6 +51,9 @@ class PostgresStore:
     def __init__(self, url: str) -> None:
         self._url = url
         self._locked: set[str] = set()
+        # A tool can save a memory while the agent saves an event. Without this, the event would
+        # become a part of the change of the memory, and be lost if that fails.
+        self._busy = threading.RLock()
         self._connection = self._connect()
 
     def __enter__(self) -> Self:
@@ -112,7 +116,7 @@ class PostgresStore:
     @contextmanager
     def change_memories(self, user: str) -> Generator[Memories]:
         try:
-            with self._connection.transaction():
+            with self._busy, self._connection.transaction():
                 lock = "SELECT pg_advisory_xact_lock(hashtextextended(%s, 1))"
                 self._execute(lock, user)
                 memories = self.read_memories(user)
@@ -142,8 +146,9 @@ class PostgresStore:
 
     def _execute(self, query: LiteralString, *values: object) -> list[tuple[Any, ...]]:
         try:
-            cursor = self._connection.execute(query, values)
-            return cursor.fetchall() if cursor.description else []
+            with self._busy:
+                cursor = self._connection.execute(query, values)
+                return cursor.fetchall() if cursor.description else []
         except psycopg.Error as error:
             raise StoreError(f"The database failed: {error}") from error
 

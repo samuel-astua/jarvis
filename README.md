@@ -1,13 +1,13 @@
 # Jarvis
 
-A personal voice agent that runs on hardware at home, using local models.
+A personal voice agent that runs at home, with the model that you choose.
 
 **Status:** early development. The agent answers typed questions, tells the time, reads,
 creates and deletes notes, and remembers what matters between chats.
 
 ## Goals
 
-- **Local:** speech, reasoning and memory run at home, with no cloud models.
+- **Yours:** speech, memory and tools run at home. The model runs where you want: at home or at a provider.
 - **Built from scratch:** a custom agent harness, without an agent framework.
 - **Safe by default:** every action passes a permission gate, and risky ones need approval.
 - **Voice first:** start on a Linux PC, then add the phone and the home.
@@ -37,15 +37,21 @@ open yourself, and `infra/` will follow when they have content.
 
 The agent needs a model and the tool gateway, each in its own terminal.
 
-**1. The model.** You need [Ollama](https://ollama.com) with a model that can call tools:
+**1. The model.** The agent is made for a large model that is good with tools. Any server with an
+OpenAI-style API works. Say once which one you use:
 
 ```bash
-ollama pull lfm3:1.7b
-OLLAMA_CONTEXT_LENGTH=16384 ollama serve
+export JARVIS_MODEL=NAME
+export JARVIS_MODEL_URL=https://models.example/v1
+export JARVIS_MODEL_CONTEXT=128000   # most servers do not say how much the model can read
+export JARVIS_MODEL_KEY=...          # only if the server needs a key. It is never saved
 ```
 
-This gives the model a context of 16,384 tokens. The agent asks Ollama for the size, so any other size
-works too.
+Your messages, your memories and the results of tools go to that server. Models that think need space
+for it, so use a context of at least 32,000 tokens. If the server fails for a moment, the agent
+tries up to three times.
+
+To keep everything on your computer, [use a small model](#use-a-small-model) instead.
 
 **2. The tool gateway.** The first time, prepare it:
 
@@ -176,33 +182,37 @@ tells you.
 
 The saved chat always has the complete messages. See [the decision](docs/adr/0011-long-chats.md).
 
-## Use a larger model
+## Use a small model
 
-Any server with an OpenAI-style API works. Most of them do not say how large the context is, so set it:
+`--small-model` uses `lfm3:1.7b` with [Ollama](https://ollama.com) on your computer. Nothing leaves it,
+and the `JARVIS_MODEL` variables are ignored:
 
 ```bash
-export JARVIS_MODEL_KEY=...   # only if the server needs a key. It is never saved
-uv run agent --url https://models.example/v1 --model NAME --context 128000 --large-model \
-  --embedding-url http://127.0.0.1:11434/v1
+ollama pull lfm3:1.7b
+OLLAMA_CONTEXT_LENGTH=16384 ollama serve
 ```
 
-- Your messages, your memories and the results of tools go to that server.
-- **`--large-model`** is for a model that is good with tools and long texts. It reads a whole chat at once
-  to find what to remember, and it can search your memories when not all of them fit. Without
-  this option, the model gets many small questions instead, which small models answer better.
-- **`--embedding-url`** keeps the embedding model on your computer, for a server that has none.
-- Models that think need space for it. Use a context of at least 32,000 tokens.
+```bash
+uv run agent --small-model                  # or another one: --model NAME
+```
+
+This gives the model a context of 16,384 tokens. The agent asks Ollama for the size, so any other size
+works too. Small models make more mistakes, so they get no tools for your memories, and never write
+them: code copies your words instead.
 
 ## Memory
 
-The agent remembers things between chats, in your own words:
+The agent remembers things between chats:
 
-- **You ask for it:** "Remember that I'm allergic to shellfish", "Recuerda que…" or "Lembra-te de que…".
+- **You ask for it:** "Remember that I'm allergic to shellfish".
 - **It matters in the chat:** when you work on something of your own, such as a move or an exam, the
-  agent saves what belongs to it. It does this when you pause for two minutes or leave, and tells you.
-  Remarks such as "I have the flu" are not saved.
+  agent saves what belongs to it. Remarks such as "I have the flu" are not saved.
 
-It uses a small embedding model to find memories in any language. Without it, it uses keywords:
+The model writes each memory as a short sentence, and what you said is kept next to it. The agent
+always tells you what it saved. It looks at the chat again when you pause for two minutes or leave.
+
+A small embedding model on your computer finds memories in any language. It needs
+[Ollama](https://ollama.com). Without it, the agent uses keywords:
 
 ```bash
 ollama pull embeddinggemma-2:270m-q8_0-text
@@ -211,7 +221,8 @@ ollama pull embeddinggemma-2:270m-q8_0-text
 | In a chat, type | What happens |
 |---|---|
 | `/memories` | Lists your memories. `/memories all` also shows old ones |
-| `/remember I'm left-handed` | Saves this |
+| `/memories 3` | Shows memory 3 and what you said |
+| `/remember I'm left-handed` | Saves exactly this |
 | `/forget 3` | Deletes memory 3. The saved chats that mention it do not change |
 | `/correct 3 I'm right-handed` | Changes its words |
 | `/always 3` | Sends it to the model in every chat. `/always 3 off` stops this |
@@ -219,12 +230,15 @@ ollama pull embeddinggemma-2:270m-q8_0-text
 
 A memory with a date, such as "I'm in a cast until 10 February", is kept after that date, and the agent
 knows that it is over. If something it noticed has no date, the agent asks you after some time if it is
-still true. Until you answer, it does not use it. Passwords, PINs and card numbers are never saved, and neither is anything from a chat that
-read untrusted text, unless you ask.
+still true. Until you answer, it does not use it.
+
+The agent refuses to save passwords, codes, keys and card numbers. It also asks the model, with the
+messages around it, if something is a secret. This finds most of them, but not all.
+What you type is also in the saved chat, so do not type a password at all. In a chat that read untrusted
+text, the model cannot save anything, and only what you ask for is kept, in your exact words.
 
 Memories are in `agents/harness/logs/memory/`, or in Postgres with your chats, for each user.
-With a larger model, add `--large-model` (see [Use a larger model](#use-a-larger-model)). `--no-memory`
-turns all of this off. See [the decision](docs/adr/0012-memory-between-chats.md).
+`--no-memory` turns all of this off. See [the decision](docs/adr/0012-memory-between-chats.md).
 
 ## Limits and saved chats
 

@@ -11,12 +11,12 @@ from jarvis_harness.agent import ContextUse
 from jarvis_harness.gateway import Approvals, GatewayError, Preferences
 from jarvis_harness.memory import MemoryBook, MemoryProblem
 from jarvis_harness.model import ModelError
-from jarvis_harness.reviewing import describe_memories, describe_saved
+from jarvis_harness.reviewing import describe_memories, describe_saved, describe_source
 
 AUTO_USAGE = "Use /auto, /auto on, /auto on 1h or /auto off."
 MEMORY_USAGE = (
-    "Use /memories, /memories all, /remember TEXT, /forget 12, /correct 12 TEXT, /always 12, "
-    "/always 12 off or /undo."
+    "Use /memories, /memories all, /memories 12, /remember TEXT, /forget 12, /correct 12 TEXT, "
+    "/always 12, /always 12 off or /undo."
 )
 COMMANDS = f"{AUTO_USAGE} {MEMORY_USAGE} Or use /context."
 _COMMAND = re.compile(r"/[a-z]+(\s.*)?", re.DOTALL)
@@ -81,6 +81,8 @@ def _memory_command(text: str, memory: MemoryBook) -> str:
             return describe_memories(shown, today) + hint
         case ["/memories", "all"]:
             return describe_memories(list(memory.read().items.values()), memory.today)
+        case ["/memories", number] if number.isdecimal():
+            return describe_source(memory.get(int(number)), memory.today)
         case ["/remember", *_] if wanted := text.removeprefix("/remember").strip():
             return describe_saved(memory.remember(wanted))
         case ["/forget", number] if number.isdecimal():

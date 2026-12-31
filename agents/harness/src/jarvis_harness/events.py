@@ -17,9 +17,10 @@ from pydantic import JsonValue, ValidationError
 
 from jarvis_harness.messages import Record
 
-EVENT_VERSION = 3
+EVENT_VERSION = 4
 # Version 2 has no context_reduced, and repeats every message in each model_requested.
-READABLE_VERSIONS = (2, EVENT_VERSION)
+# Version 3 does not say which tools belong to the memory.
+READABLE_VERSIONS = (2, 3, EVENT_VERSION)
 
 
 class EventType(StrEnum):

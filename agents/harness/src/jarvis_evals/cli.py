@@ -1,7 +1,6 @@
 """Command line for the evals."""
 
 import argparse
-import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,15 +13,23 @@ from jarvis_evals.memory import PARTS, load_memory_suite, run_memory_suite
 from jarvis_evals.report import Report, Trial, format_comparison, format_report, format_trial
 from jarvis_evals.runner import AgentTarget, run_suite
 from jarvis_evals.suite import SuiteError, load_suite
-from jarvis_harness.cli import KEY_VARIABLE
 from jarvis_harness.embeddings import DEFAULT_EMBEDDING_MODEL, ApiEmbedder
 from jarvis_harness.model import ChatCompletionsModel, Model, ModelInfo
+from jarvis_harness.model_options import (
+    HELP,
+    LOCAL_URL,
+    ModelOptionsError,
+    add_model_options,
+    choose_model,
+)
 
 
 def main(
     argv: Sequence[str] | None = None, model: Model | None = None, judge: Model | None = None
 ) -> int:
-    parser = argparse.ArgumentParser(prog="evals", description="Measure how well the agent works.")
+    parser = argparse.ArgumentParser(
+        prog="evals", description="Measure how well the agent works.", epilog=HELP
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser("run", help="run a suite and print a score")
@@ -30,13 +37,9 @@ def main(
     run.add_argument("--case", action="append", default=[], help="run only this case; repeatable")
     run.add_argument("--tag", action="append", default=[], help="run only this tag; repeatable")
     run.add_argument("--runs", type=int, help="runs for each case, default: set by the suite")
-    run.add_argument("--model", default="lfm3:1.7b", help="default: %(default)s")
-    run.add_argument("--url", default="http://127.0.0.1:11434/v1", help="default: %(default)s")
-    run.add_argument(
-        "--context", type=int, metavar="TOKENS", help="use less context than the server allows"
-    )
-    run.add_argument("--judge-model", help="default: same as --model")
-    run.add_argument("--judge-url", help="default: same as --url")
+    add_model_options(run)
+    run.add_argument("--judge-model", help="default: the model of the agent")
+    run.add_argument("--judge-url", help="default: the server of the agent")
     run.add_argument(
         "--judge-context", type=int, metavar="TOKENS", help="if its server does not say it"
     )
@@ -52,14 +55,11 @@ def main(
     memory.add_argument("suite", type=Path, help="YAML file")
     memory.add_argument("--part", action="append", choices=PARTS, help="run only this; repeatable")
     memory.add_argument("--chat", action="append", default=[], help="use only this; repeatable")
-    memory.add_argument("--model", default="lfm3:1.7b", help="default: %(default)s")
+    add_model_options(memory)
     memory.add_argument("--embedding-model", default=DEFAULT_EMBEDDING_MODEL, metavar="NAME")
-    memory.add_argument("--url", default="http://127.0.0.1:11434/v1", help="default: %(default)s")
     memory.add_argument(
-        "--context", type=int, metavar="TOKENS", help="if the server does not say it"
+        "--embedding-url", default=LOCAL_URL, metavar="URL", help="default: %(default)s"
     )
-    memory.add_argument("--embedding-url", metavar="URL", help="default: the same as --url")
-    memory.add_argument("--large-model", action="store_true", help="as for the agent")
     memory.add_argument(
         "--pause", type=float, default=0, metavar="SECONDS", help="wait between chats, to stay cool"
     )
@@ -72,7 +72,7 @@ def main(
         if options.command == "memory":
             return _run_memory(options, model)
         return _run(options, model, judge)
-    except SuiteError as error:
+    except (ModelOptionsError, SuiteError) as error:
         print(error, file=sys.stderr)
         return 2
     except KeyboardInterrupt:
@@ -96,12 +96,10 @@ def _run(options: argparse.Namespace, model: Model | None, judge: Model | None) 
     if options.runs is not None and options.runs < 1:
         raise SuiteError("--runs must be at least 1.")
 
-    model = model or _model(options.model, options.url, options.context)
-    judge_name = options.judge_model or options.model
-    if judge is None and options.judge_url:
-        # The key is for the server of the agent's model, so another server does not get it.
-        judge = _model(judge_name, options.judge_url, options.judge_context, key="")
-    judge = judge or _model(judge_name, options.url, options.judge_context)
+    if model is None or judge is None:
+        info, key = choose_model(options)
+        model = model or ChatCompletionsModel(info, key=key)
+        judge = judge or _judge(options, info, key)
     report = run_suite(
         suite,
         AgentTarget(model),
@@ -119,21 +117,30 @@ def _run(options: argparse.Namespace, model: Model | None, judge: Model | None) 
     return 1 if report.errors or report.score * 100 < options.min_score else 0
 
 
-def _model(name: str, url: str, context: int | None, key: str | None = None) -> Model:
-    info = ModelInfo(name=name, base_url=url, context_tokens=context)
-    key = os.environ.get(KEY_VARIABLE, "") if key is None else key
-    return ChatCompletionsModel(info, key=key)
+def _judge(options: argparse.Namespace, info: ModelInfo, key: str) -> Model:
+    """Use the model of the agent, unless the options say something else."""
+    is_same = not options.judge_model and not options.judge_url
+    judge = ModelInfo(
+        name=options.judge_model or info.name,
+        base_url=options.judge_url or info.base_url,
+        context_tokens=options.judge_context or (info.context_tokens if is_same else None),
+    )
+    # The key is for the server of the agent's model, so another server does not get it.
+    return ChatCompletionsModel(judge, key="" if options.judge_url else key)
 
 
 def _run_memory(options: argparse.Namespace, model: Model | None) -> int:
+    if model is None:
+        info, key = choose_model(options)
+        model = ChatCompletionsModel(info, key=key)
     scores = run_memory_suite(
         load_memory_suite(options.suite),
-        model or _model(options.model, options.url, options.context),
-        ApiEmbedder(options.embedding_url or options.url, options.embedding_model),
+        model,
+        ApiEmbedder(options.embedding_url, options.embedding_model),
         options.part or PARTS,
         options.chat,
         options.pause,
-        options.large_model,
+        is_small=options.small_model,
     )
     print("\n".join(str(score) for score in scores))
     return 0

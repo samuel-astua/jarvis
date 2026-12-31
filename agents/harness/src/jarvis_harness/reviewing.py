@@ -7,12 +7,25 @@ from jarvis_harness.context import Context
 from jarvis_harness.dates import find_last_date
 from jarvis_harness.events import EventStore, StoreError
 from jarvis_harness.history import restore
-from jarvis_harness.memory import MEMORY_SEARCH, ChatState, Memory, MemoryBook, MemoryProblem
+from jarvis_harness.memory import (
+    MEMORY_SAVE,
+    ChatState,
+    Found,
+    Memory,
+    MemoryBook,
+    MemoryProblem,
+    check,
+)
+from jarvis_harness.memory_tools import has_outside_text
+from jarvis_harness.messages import Message, UserMessage
 from jarvis_harness.model import ModelError
-from jarvis_harness.noticing import SMALLEST_CHAT, Noticer, Stopped, asked_to_remember
+from jarvis_harness.noticing import Noticer, Stopped, asked_to_remember
+from jarvis_harness.secret_check import SecretCheck
 from jarvis_harness.words import fold
 
 SIMILAR = 0.6  # Below this, two memories are never about the same thing.
+SAVE_ANYWAY = "To save it anyway, type /remember and the text."
+MAYBE_SECRET = f"I did not save this, because it may be a password or a code. {SAVE_ANYWAY}"
 YES = {"yes", "y", "si", "s", "sim"}
 NO = {"no", "n", "nao"}
 
@@ -26,26 +39,66 @@ class Reviewer:
         noticer: Noticer,
         store: EventStore,
         is_untrusted: Callable[[str], bool],
+        is_secret: SecretCheck,
+        *,
+        model_saves: bool = False,
     ) -> None:
+        """`model_saves` means that the model has the tool to save memories."""
+        self._model_saves = model_saves
+        self._first_new = 0
         self._book = book
         self._noticer = noticer
         self._store = store
         self._is_untrusted = is_untrusted
+        self._is_secret = is_secret
 
-    def save_request(self, text: str, chat_id: str = "") -> str | None:
+    def before_request(self, text: str, context: Context) -> list[str]:
+        """Prepare for a message to the model. Return what to show."""
+        self._book.start_change()
+        self._first_new = self._book.read().next_id
+        if self._model_saves:
+            return []
+        messages = [*context.messages, UserMessage(content=text)]
+        shown = self._save_request(text, context.id, messages)
+        return [shown] if shown else []
+
+    def after_request(self, text: str, context: Context, messages: Sequence[Message]) -> list[str]:
+        """Return what the user must know about the new `messages` of the model and the tools."""
+        if not self._model_saves:
+            return []
+        news = [
+            describe_saved(memory)
+            for memory in self._book.read().items.values()
+            if memory.id >= self._first_new and memory.chat_id == context.id
+        ]
+        # What the user asks for never depends on the model alone.
+        used_tool = any(
+            m.role == "tool" and m.name == MEMORY_SAVE and m.kind == "memory" and not m.is_error
+            for m in messages
+        )
+        if not used_tool and (shown := self._save_request(text, context.id, context.messages)):
+            news.append(shown)
+        return news
+
+    def _save_request(self, text: str, chat_id: str, messages: Sequence[Message]) -> str | None:
         """Save at once what the user asks to remember. Return what to show."""
         wanted = asked_to_remember(text)
         if wanted is None:
             return None
         try:
+            check(wanted)
+            if self._is_secret([wanted, text], messages):
+                return MAYBE_SECRET
             return describe_saved(self._book.remember(wanted, chat_id))
         except MemoryProblem as error:
             return str(error)
+        except ModelError:
+            return f"I could not check if this is a secret, so I did not save it. {SAVE_ANYWAY}"
 
     def mark(self, context: Context) -> None:
         """Note that a chat has new messages, so that `review` looks at it, even after a crash."""
         count = len(_said(context))
-        if count < SMALLEST_CHAT:
+        if count < self._noticer.smallest_chat:
             return
         state = self._book.read().chats.get(context.id, ChatState())
         if not state.waiting:
@@ -83,20 +136,24 @@ class Reviewer:
             self._done(chat_id, seen)  # It was deleted, or another version saved it.
             return []
         said = _said(history.context)
-        used_tools = any(  # A search in the memory only returns the words of the user.
-            message.role == "tool" and message.name != MEMORY_SEARCH
-            for message in history.context.messages
-        )
-        if used_tools and self._is_untrusted(chat_id):
+        if has_outside_text(history.context.messages, lambda: self._is_untrusted(chat_id)):
             self._done(chat_id, len(said))
             return []
-        found = self._noticer.notice(said, seen)
+        known = list(self._book.read().items.values())
+        already = [Found(text=m.text, source=m.source) for m in known if m.chat_id == chat_id]
+        found = self._noticer.notice(said, seen, already)
         if found is None:
             # The chat can still become important, so its messages are not done.
             self._done(chat_id, seen)
             return []
-        known = {memory.text for memory in self._book.read().items.values()}
-        new = [sentence for sentence in found.sentences if sentence not in known]
+        texts = {memory.text for memory in known}
+        messages = history.context.messages
+        new = [
+            item
+            for item in found.found
+            if item.text not in texts
+            and not self._is_secret([item.text, item.source or item.text], messages)
+        ]
         saved = self._book.notice(new, found.topic, chat_id, found.days) if new else []
         self._done(chat_id, len(said))
         return [describe_saved(memory) for memory in saved]
@@ -148,6 +205,12 @@ def describe_saved(memory: Memory) -> str:
     until = f" until {_day(memory.until)}" if memory.until else ""
     topic = f" ({memory.topic})" if memory.topic else ""
     return f"Remembered{until}{topic}: {memory.text}  (/forget {memory.id})"
+
+
+def describe_source(memory: Memory, today: date) -> str:
+    """Show one memory with what the user said."""
+    said = " ".join(memory.source.split()) or memory.text
+    return f'{memory.text}\n  You said: "{said}"\n  {_details(memory, today)}'
 
 
 def describe_memories(memories: Sequence[Memory], today: date) -> str:

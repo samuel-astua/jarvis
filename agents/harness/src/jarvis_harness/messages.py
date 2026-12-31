@@ -5,6 +5,11 @@ from typing import Annotated, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
+type ToolKind = Literal["outside", "memory", "none"]
+"""`memory` tools belong to the agent and only work with what the user said. All others can bring in
+text that anybody wrote. Only our own code can say that a tool is not from outside. `none` is for an
+error of our own code because there is no such tool, so nothing came in."""
+
 
 class Record(BaseModel):
     """Base for data that never changes once it is created."""
@@ -64,6 +69,7 @@ class ToolMessage(Record):
     name: str
     content: str
     is_error: bool = False
+    kind: ToolKind = "outside"
 
 
 type Message = Annotated[
@@ -101,6 +107,7 @@ def format_messages(messages: tuple[Message, ...]) -> str:
                 lines += [f"-> {call.name}({call.arguments})" for call in message.tool_calls]
                 blocks.append("\n".join(lines))
             case ToolMessage():
-                label = "tool error" if message.is_error else "tool"
+                label = "memory" if message.kind == "memory" else "tool"
+                label += " error" if message.is_error else ""
                 blocks.append(f"[{label}: {message.name}]\n{message.content}")
     return "\n\n".join(blocks)

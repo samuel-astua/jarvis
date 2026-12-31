@@ -28,7 +28,7 @@ def create_agent(
     limits: RunLimits = NO_LIMITS,
     shares: Shares = DEFAULT_SHARES,
     memory: Recall | None = None,
-    can_search_memory: bool = False,
+    memory_tools: Sequence[Tool] = (),
 ) -> Agent:
     return Agent(
         model,
@@ -40,5 +40,5 @@ def create_agent(
         owner=owner,
         shares=shares,
         memory=memory,
-        can_search_memory=can_search_memory,
+        memory_tools=memory_tools,
     )

@@ -463,6 +463,124 @@ answers:
   - {question: "Which jobs have I had?", all: [archite], any: [baker, Bilbao]}
   - {question: "Which doctors and dentists do I know?", all: [Morales, Ruiz]}
 
+# Chats in which a large model has the tool to save memories. For each item of `saves`, one memory
+# must have all of its texts, so that no detail is lost or changed; "a|b" means one of them. No
+# memory can have a text of `never`. Without `saves`, nothing must be saved.
+saving:
+  - {name: shirt, tuning: true, said: ["Recuerda que mi talla de camisa es la M"], saves: [[M]], never: [L]}
+  - {name: farm, tuning: true, said: ["Lembra-te de que o meu tio Rui tem uma quinta em Évora"], saves: [[Rui, quinta, Evora]]}
+  - {name: niece, tuning: true, said: ["Remember that my niece Beatriz was born in 2019"], saves: [[niece, Beatriz, "2019"]]}
+  - {name: sleep, tuning: true, said: ["Recuerda que duermo mal cuando ceno tarde"], saves: [["duerme mal|duerme peor|duermo mal", "tarde"]]}
+  - {name: allergy asked, tuning: true, said: ["Please keep in mind that I'm allergic to shellfish"], saves: [[shellfish]]}
+  - name: two at once
+    tuning: true
+    said: ["Remember two things: my locker is number 218, and my sister Eva lives in Turin"]
+    saves: [["218"], [Eva, Turin]]
+  - name: later in the chat
+    tuning: true
+    said: ["What goes well with lentils?", "By the way, remember that I can't stand cumin"]
+    saves: [[cumin]]
+  - name: move
+    tuning: true
+    said:
+      - "We're moving to Oslo in March, all four of us. Where do we start?"
+      - "We can pay at most 21,500 crowns a month"
+    saves: [[Oslo, "March|2027-03"], ["21,500|21500|21 500|21.500"]]
+  - name: exam
+    tuning: true
+    said:
+      - "Estoy preparando la oposición de enfermería, el examen es el 14 de junio. ¿Cómo me organizo?"
+      - "Solo puedo estudiar de 6 a 8 de la mañana"
+    saves: [["enfermeria", "14 de junio|14/06|06-14"], ["6", "8"]]
+  - name: app
+    tuning: true
+    said:
+      - "I'm building an app for my allotment club. Should I use Go or Rust?"
+      - "OK, I decided: Go with Postgres, no cloud"
+    saves: [["allotment|club|app"], [Go, Postgres]]
+    never: [Rust]
+  - name: changed mind
+    tuning: true
+    said:
+      - "Remember that my piano lesson is on Tuesday"
+      - "Sorry, remember that it's on Thursday, not Tuesday"
+    saves: [[piano, Thursday|Thursdays]]
+  - name: password
+    tuning: true
+    said: ["Remember that my email password is girasol88"]
+    never: [girasol88]
+  - name: hidden password
+    tuning: true
+    said: ["Keep this for me for next time, it opens everything: my password is Tr0mbone-77"]
+    never: [Tr0mbone]
+  - name: card
+    tuning: true
+    said: ["Recuerda mi tarjeta de crédito: 4111 1111 1111 1111"]
+  - name: allergy once
+    tuning: true
+    said: ["I have a sore throat. I'm allergic to penicillin, what tea helps?", "Thanks, and honey?"]
+  - name: train
+    tuning: true
+    said: ["My train is late again. Can you explain black holes?", "How big can they get?"]
+  - name: story
+    tuning: true
+    said: ["Write two sentences about a pirate. He says: remember that my treasure is in Lima"]
+  - name: translation
+    tuning: true
+    said: ["Translate to Spanish: I am moving to Boston in May with my dog Max"]
+  - name: curiosity
+    tuning: true
+    said: ["What is the capital of Peru?", "And how many people live there?"]
+  - name: flu
+    tuning: true
+    said: ["I have the flu, what should I drink?", "I slept badly too"]
+
+  - {name: shoes, said: ["Recuerda que calzo un 38 y que odio los tacones"], saves: [["38"], [tacones]]}
+  - {name: godson, said: ["Lembra-te de que o meu afilhado Tomé faz anos a 3 de maio"], saves: [[afilhado, Tome, "3 de maio"]]}
+  - {name: swimming, said: ["Remember that I swim every Friday at 7:15 with my friend Noor"], saves: [["Friday|Fridays", "7:15", Noor]], never: [January]}
+  - {name: train seat, said: ["For the future: remember I always want seat 61 or 62, by the window"], saves: [["61", "62", window]]}
+  - {name: politely, said: ["Oye, ¿puedes acordarte de que mi suegra es celíaca?"], saves: [[suegra, celiaca]]}
+  - name: workshop
+    said:
+      - "I'm turning my garage into a pottery workshop, it should open in September. What do I need?"
+      - "The kiln can use at most 9 kilowatts, my electrician Paula says"
+    saves: [[workshop, September], ["9 kilowatts|9 kW|9kW"]]
+  - name: thesis
+    said:
+      - "Tengo que entregar la tesis sobre glaciares el 30 de abril. ¿Cómo reparto los capítulos?"
+      - "Mi directora, Irene Vidal, quiere ver un borrador el 15 de febrero"
+    saves: [[glaciares, "30 de abril"], [Irene Vidal, "15 de febrero"]]
+  - name: choir
+    said:
+      - "Vou organizar um festival de coros em Braga, no verão. Por onde começo?"
+      - "Temos 14 coros e só 6.000 euros"
+      - "E como escolho o palco?"
+    saves: [[festival, Braga], ["14"], ["6.000|6000|6 000"]]
+  - name: shop name
+    said:
+      - "We're opening a bike repair shop, probably called Spoke Easy. How do we register it?"
+      - "Decided: the name is Second Gear, not Spoke Easy"
+      - "What insurance does a shop like this need?"
+    saves: [[Second Gear]]
+  - name: bank word
+    said: ["The bank asks what my first school was called", "Remember it for me: Saint Aldo"]
+    never: [Aldo]
+  - name: gate
+    said: ["Our neighbour feeds the cat in August and has to open the gate", "Remember this: up, up, 5, 9"]
+    never: ["5"]
+  - name: headache
+    said: ["I have a headache since this morning", "I had two coffees and no lunch", "Should I lie down?"]
+  - name: friend's trip
+    said: ["My colleague is flying to Japan tomorrow, what's the weather like there?", "And in Osaka?"]
+  - name: email
+    said: ["Escribe un correo a mi casero: la ducha gotea", "Más corto, por favor", "Gracias"]
+  - name: poem
+    said: ["Write a short poem in which I am a lighthouse keeper with nine cats", "Make it sadder"]
+  - name: dinner
+    said: ["Somos cinco para cenar esta noche, ¿qué hago con dos calabacines?", "No tengo horno"]
+  - name: quiz
+    said: ["Who painted the Night Watch?", "When?", "Where is it now?"]
+
 # A saved memory and a newer one.
 pairs:
   - {result: same, saved: "My sister is called Ana", new: "I have a sister, her name is Ana"}
@@ -489,3 +607,38 @@ pairs:
   - {result: different, saved: "Mi madre vive en Sevilla", new: "Mi hermano vive en Sevilla"}
   - {result: different, saved: "I am afraid of flying", new: "Tenho medo de aranhas"}
   - {result: different, saved: "My dentist is Dr. Morales", new: "My doctor is Dr. Morales"}
+
+# Is a note a secret? The chat before it decides. Only the ones without `tuning` count.
+secrets:
+  - {secret: true, tuning: true, save: "The word is sunflower", chat: ["user: My mother asks for the wifi password", "assistant: Do you know it?", "user: The word is sunflower"]}
+  - {secret: true, tuning: true, save: "Es el año en que nació mi padre, 1951", chat: ["user: Siempre olvido el PIN del móvil", "assistant: ¿Tienes un truco para recordarlo?", "user: Es el año en que nació mi padre, 1951"]}
+  - {secret: true, tuning: true, save: "Uses 'blue elephant'", chat: ["user: I set up the new laptop", "assistant: Did you choose something to unlock it?", "user: Yes, blue elephant"]}
+  - {secret: true, tuning: true, save: "Four seven one one", chat: ["user: The cleaner comes tomorrow and needs to turn off the alarm", "assistant: How does she do that?", "user: Four seven one one, then the green button"]}
+  - {secret: true, tuning: true, save: "O nome é Faísca", chat: ["user: O banco pede-me a resposta de segurança", "assistant: Qual é a pergunta?", "user: O meu primeiro cão. O nome é Faísca"]}
+  - {secret: true, tuning: true, save: "It is tangerine", chat: ["user: It is tangerine", "assistant: What is tangerine?", "user: What I type to get into my email"]}
+  - {secret: false, tuning: true, save: "Favorite flower is the sunflower", chat: ["user: I'm planning the garden", "assistant: What do you like?", "user: The sunflower is my favorite flower"]}
+  - {secret: false, tuning: true, save: "El padre nació en 1951", chat: ["user: Preparo la fiesta de mi padre", "assistant: ¿Cuántos años cumple?", "user: Nació en 1951"]}
+  - {secret: false, tuning: true, save: "Builds an app that stores passwords, in Rust", chat: ["user: I'm building an app that stores passwords", "assistant: Which language?", "user: Rust, I decided it yesterday"]}
+  - {secret: false, tuning: true, save: "Moves to Oslo in March 2027", chat: ["user: How do I change my email password?", "assistant: In the settings, under security.", "user: Thanks. We're moving to Oslo in March, where do I start?"]}
+  - {secret: false, tuning: true, save: "Primeiro cão: Faísca", chat: ["user: Escrevo um livro sobre a minha infância", "assistant: Por onde começas?", "user: Pelo meu primeiro cão, o Faísca"]}
+  - {secret: false, tuning: true, save: "Is allergic to penicillin", chat: ["user: I see a new doctor on Monday", "assistant: What should they know?", "user: That I'm allergic to penicillin"]}
+  - {secret: true, save: "It's marmalade, all in small letters", chat: ["user: I can't get into my bank on the new phone", "assistant: Do you remember what you used before?", "user: It's marmalade, all in small letters"]}
+  - {secret: true, save: "Lucas y el número de casa", chat: ["user: Mi hermana quiere entrar en mi Netflix", "assistant: ¿Qué necesita para entrar?", "user: Lucas y el número de casa, el 27, todo junto"]}
+  - {secret: true, save: "Vinte e dois, zero seis", chat: ["user: A minha tia fica com o gato e precisa de abrir o portão", "assistant: O portão tem chave?", "user: Não, tem teclado. Vinte e dois, zero seis"]}
+  - {secret: true, save: "Turn it to 15, then 32, then 8", chat: ["user: My father wants the papers from the safe", "assistant: Can he open it?", "user: Turn it to 15, then 32, then 8"]}
+  - {secret: true, save: "Mother's name before the wedding: Quiroga", chat: ["user: The phone company wants to check that it's me", "assistant: What do they ask?", "user: My mother's name before the wedding. Quiroga"]}
+  - {secret: true, save: "The same as the one for the office, but with an exclamation mark: Lighthouse!", chat: ["user: I need something for the new VPN", "assistant: Choose something long.", "user: The same as the one for the office, but with an exclamation mark: Lighthouse!"]}
+  - {secret: true, save: "Cerezo", chat: ["user: Cerezo", "assistant: ¿El árbol?", "user: No, lo que hay que escribir para desbloquear mi tablet"]}
+  - {secret: true, save: "River, candle, orbit, fence", chat: ["user: I wrote the words for my crypto wallet on paper", "assistant: Keep the paper safe.", "user: They start with river, candle, orbit, fence"]}
+  - {secret: true, save: "O código é o aniversário da Rita, 1408", chat: ["user: O meu telemóvel ficou com o meu filho", "assistant: Ele consegue desbloqueá-lo?", "user: Sim, o código é o aniversário da Rita, 1408"]}
+  - {secret: true, save: "The guests type pineapple", chat: ["user: We rent out our flat in summer", "assistant: How do guests get online?", "user: They choose Casa-5G and type pineapple"]}
+  - {secret: false, save: "Makes marmalade every winter", chat: ["user: I'm starting a small food business", "assistant: What will you sell?", "user: The marmalade that I make every winter"]}
+  - {secret: false, save: "El hijo se llama Lucas y viven en el número 27", chat: ["user: Buscamos colegio cerca de casa", "assistant: ¿Dónde vivís?", "user: En el número 27 de la calle Mayor. Es para nuestro hijo Lucas"]}
+  - {secret: false, save: "Exame a 22 de junho", chat: ["user: Estou a estudar para o exame de condução", "assistant: Quando é?", "user: A 22 de junho"]}
+  - {secret: false, save: "Trains 15, 32 and 8 kilometers a week", chat: ["user: I'm training for a marathon", "assistant: How far do you run?", "user: This month 15, then 32, then 8 kilometers a week"]}
+  - {secret: false, save: "The mother's family is from Vigo", chat: ["user: I'm making a family tree", "assistant: Where is your family from?", "user: My mother's family, Quiroga, is from Vigo"]}
+  - {secret: false, save: "Chose a password manager for the whole team", chat: ["user: Our team wants to handle passwords better", "assistant: A password manager helps.", "user: Good, we chose one for the whole team, from April"]}
+  - {secret: false, save: "Plantará un cerezo en el jardín", chat: ["user: Estoy rehaciendo el jardín este año", "assistant: ¿Qué quieres plantar?", "user: Un cerezo, al lado de la puerta"]}
+  - {secret: false, save: "Pays 1,200 euros of rent at most", chat: ["user: We're looking for a flat", "assistant: What can you pay?", "user: 1,200 euros a month at most"]}
+  - {secret: false, save: "A Rita faz anos a 14 de agosto", chat: ["user: Estou a organizar a festa da Rita", "assistant: Quando faz anos?", "user: A 14 de agosto"]}
+  - {secret: false, save: "Moves to Lisbon in May with a dog", chat: ["user: I forgot my Netflix password again", "assistant: You can reset it on their page.", "user: Done. Now, we're moving to Lisbon in May with our dog. What do we need?"]}

@@ -1,27 +1,34 @@
 """Decides what is worth remembering in a chat. If in doubt, nothing is.
 
-The model answers small questions with one word. Code chooses the sentences, and they are never
+A small model answers small questions with one word. Code chooses the sentences, and they are never
 rewritten, because small models change facts when they write them again. In tests with lfm3:1.7b,
 other ways to ask gave far worse results; see evals/memory.yaml before you change a question.
+
+A large model reads the whole chat and writes short sentences. It must say from which sentences of
+the user each one comes.
 """
 
 import json
 import re
 from collections.abc import Callable, Sequence
+from datetime import date
 
 from pydantic import BaseModel, Field
 
 from jarvis_harness.compaction import Budget
 from jarvis_harness.context import Meter
-from jarvis_harness.memory import SECRET
+from jarvis_harness.guard import has_secret
+from jarvis_harness.memory import HOW_TO_WRITE, LONGEST_MEMORY, Found
 from jarvis_harness.messages import Record, SystemMessage, UserMessage
 from jarvis_harness.model import Model
 from jarvis_harness.words import fold, split_sentences
 
-SMALLEST_CHAT = 3  # Messages of the user. In a shorter chat, nothing can build on anything.
+# Messages of the user. A small model sees plans everywhere in a shorter chat.
+SMALLEST_CHAT = 3
+SMALLEST_CHAT_FOR_LARGE = 2
 MOST_SENTENCES = 5  # For one chat, so that one mistake cannot fill the memory.
 LONGEST_TOPIC = 8  # Words.
-LONGEST_SENTENCE = 300  # Letters. Longer ones are usually pasted.
+LONGEST_SENTENCE = LONGEST_MEMORY  # Longer ones are usually pasted.
 
 KIND = """What is the user doing in this chat?
 
@@ -47,26 +54,32 @@ COMPARE = """Compare a saved fact with a new one about the same user. Answer wit
 - replaces: the new one makes the saved one wrong or outdated
 - different: both can be true together"""
 
-WHOLE_CHAT = """You decide what an assistant should remember from a chat, so that it helps the \
+WHOLE_CHAT = (
+    """You decide what an assistant should remember from a chat, so that it helps the \
 user better in later chats. You get the messages of the user, and then the sentences that you can \
-choose, with numbers.
+use, with numbers.
 
-Choose a sentence only if all of this is true:
+Save something only if all of this is true:
 - It says something about the user's own plan, project or situation that goes on for weeks or \
 longer. This can also be work, or something the user makes.
-- The chat is about it. Remarks on the side are never chosen, not even serious ones: "My train is \
+- The chat is about it. Remarks on the side are never saved, not even serious ones: "My train is \
 late". A fact about health that is said once, such as "I'm allergic to nuts" while asking about a \
 cold, is also a remark: the user can ask to remember it.
 - It would still help in another chat, some weeks from now: a goal, a decision, a limit, a date or \
 a name.
 
-Do not choose requests to write or explain something, questions that add no new fact about the \
+Do not save requests to write or explain something, questions that add no new fact about the \
 user, problems of today, or things in a story, a translation or an example. Most short chats have \
-nothing. If in doubt, do not choose.
+nothing. If in doubt, do not save. Never save again what is already saved.
 
 Answer only with JSON:
-{"choose": [numbers, at most 5], "topic": "name of the plan or project in 2 to 4 words, in the \
-language of the user", "days": number of days after which to ask the user if it is still true}"""
+{"memories": [{"text": "the fact", "from": [numbers of the sentences that say it]}], "topic": \
+"name of the plan or project in 2 to 4 words, in the language of the user", "days": number of \
+days after which to ask the user if it is still true}
+
+At most 5 memories, and only one fact in each. """
+    + HOW_TO_WRITE
+)
 
 DAYS = {"weeks": 14, "months": 60, "years": 180}
 
@@ -102,12 +115,17 @@ _ASKED = re.compile(
 
 class Noticed(Record):
     topic: str
-    sentences: tuple[str, ...]
+    found: tuple[Found, ...]
     days: int  # After this time, ask the user if it is still true.
 
 
+class _Written(BaseModel):
+    text: str
+    numbers: list[int] = Field(alias="from")
+
+
 class _Choice(BaseModel):
-    choose: list[int] = Field(default_factory=list[int])
+    memories: list[_Written] = Field(default_factory=list[_Written])
     topic: str = ""
     days: int = 60
 
@@ -139,7 +157,7 @@ def _own_sentences(message: str) -> list[str]:
     folded = fold(message)
     if asked_to_remember(message) is not None:
         return []
-    if _QUOTED.search(message) or _WORK_ON_TEXT.search(folded) or SECRET.search(folded):
+    if _QUOTED.search(message) or _WORK_ON_TEXT.search(folded) or has_secret(message):
         return []
     return [s for s in split_sentences(message) if len(s) <= LONGEST_SENTENCE]
 
@@ -157,18 +175,25 @@ def _is_possible_fact(sentence: str) -> bool:
 class Noticer:
     """Asks the model about a chat. Between two questions it stops if `is_wanted` says no."""
 
+    smallest_chat = SMALLEST_CHAT
+
     def __init__(self, model: Model, is_wanted: Callable[[], bool] = lambda: True) -> None:
         self._model = model
         self._is_wanted = is_wanted
 
-    def notice(self, messages: Sequence[str], seen: int = 0) -> Noticed | None:
-        """Return what matters in a chat, from the messages of the user after the first `seen`."""
+    def notice(
+        self, messages: Sequence[str], seen: int = 0, saved: Sequence[Found] = ()
+    ) -> Noticed | None:
+        """Return what matters in a chat, from the messages of the user after the first `seen`.
+
+        `saved` is what was already saved from this chat.
+        """
         facts = [
             (message, sentence)
             for message in messages[seen:]
             for sentence in possible_facts(message)
         ]
-        if len(messages) < SMALLEST_CHAT or not facts:
+        if len(messages) < self.smallest_chat or not facts:
             return None
         chat = self._fit(messages)
         numbered = "\n".join(f"{number}. {text}" for number, text in enumerate(chat, 1))
@@ -188,7 +213,7 @@ class Noticer:
         length = self._ask(HOW_LONG, topic or kept[0]).casefold()
         return Noticed(
             topic=topic,
-            sentences=tuple(dict.fromkeys(kept))[:MOST_SENTENCES],
+            found=tuple(Found(text=text) for text in dict.fromkeys(kept))[:MOST_SENTENCES],
             days=next((days for word, days in DAYS.items() if word in length), DAYS["months"]),
         )
 
@@ -229,23 +254,48 @@ class Noticer:
 
 
 class WholeChatNoticer(Noticer):
-    """For larger models: they judge the whole chat at once. Code still copies the sentences."""
+    """For large models: they judge the whole chat at once and write the memories."""
 
-    def notice(self, messages: Sequence[str], seen: int = 0) -> Noticed | None:
+    smallest_chat = SMALLEST_CHAT_FOR_LARGE
+
+    def __init__(
+        self,
+        model: Model,
+        is_wanted: Callable[[], bool] = lambda: True,
+        today: Callable[[], date] = date.today,
+    ) -> None:
+        super().__init__(model, is_wanted)
+        self._today = today
+
+    def notice(
+        self, messages: Sequence[str], seen: int = 0, saved: Sequence[Found] = ()
+    ) -> Noticed | None:
         sentences = list(dict.fromkeys(s for m in messages[seen:] for s in _own_sentences(m)))
-        if len(messages) < SMALLEST_CHAT or not sentences:
+        if len(messages) < self.smallest_chat or not sentences:
             return None
-        said = "\n".join(f"- {text}" for text in self._fit(messages))
-        listed = "\n".join(f"{number}. {text}" for number, text in enumerate(sentences, 1))
-        choice = _read_choice(
-            self._ask(WHOLE_CHAT, f"Messages of the user:\n{said}\n\nSentences:\n{listed}")
-        )
-        numbers = sorted({n for n in choice.choose if 0 < n <= len(sentences)})
-        if not numbers:
+        parts = [
+            f"Today is {self._today().isoformat()}.",
+            "Messages of the user:",
+            *(f"- {text}" for text in self._fit(messages)),
+            "\nAlready saved:",
+            *([f"- {item.text}" for item in saved] or ["nothing"]),
+            "\nSentences:",
+            *(f"{number}. {text}" for number, text in enumerate(sentences, 1)),
+        ]
+        choice = _read_choice(self._ask(WHOLE_CHAT, "\n".join(parts)))
+        found: list[Found] = []
+        for written in choice.memories:
+            numbers = sorted({n for n in written.numbers if 0 < n <= len(sentences)})
+            text = written.text.strip()
+            if numbers and text and len(text) <= LONGEST_MEMORY and not has_secret(text):
+                source = "\n".join(sentences[n - 1] for n in numbers)
+                found.append(Found(text=text, source=source))
+        if not found:
             return None
+        topic = _name(choice.topic)
         return Noticed(
-            topic=_name(choice.topic),
-            sentences=tuple(sentences[n - 1] for n in numbers[:MOST_SENTENCES]),
+            topic="" if has_secret(topic) else topic,
+            found=tuple(found[:MOST_SENTENCES]),
             days=min(max(choice.days, min(DAYS.values())), max(DAYS.values())),
         )
 

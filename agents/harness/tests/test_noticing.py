@@ -1,5 +1,6 @@
 """What is noticed in a chat and saved. The model is a stand-in; evals/ uses a real one."""
 
+import json
 from collections.abc import Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
@@ -15,8 +16,8 @@ from jarvis_harness.cli import DATABASE_VARIABLE, main
 from jarvis_harness.context import Context
 from jarvis_harness.events import MemoryStore
 from jarvis_harness.gateway import Approvals, ToolGateway
-from jarvis_harness.memory import MEMORY_SEARCH, MemoryBook, MemoryFiles, MemoryInMemory
-from jarvis_harness.messages import AssistantMessage, Message, Usage
+from jarvis_harness.memory import MEMORY_SEARCH, Found, MemoryBook, MemoryFiles, MemoryInMemory
+from jarvis_harness.messages import AssistantMessage, Message, ToolKind, Usage
 from jarvis_harness.model import ModelError, ModelInfo, ModelLimits, ModelResponse
 from jarvis_harness.noticing import (
     COMPARE,
@@ -33,6 +34,7 @@ from jarvis_harness.noticing import (
     possible_facts,
 )
 from jarvis_harness.reviewing import Reviewer
+from jarvis_harness.secret_check import JUDGE, SecretJudge
 from jarvis_harness.tools import Tool, ToolRequest
 from jarvis_harness.tools import tool as make_tool
 
@@ -49,8 +51,9 @@ class Judge:
     def __init__(self, **answers: str) -> None:
         self.info = ModelInfo(name="judge", base_url="http://fake")
         self.answers = {"kind": "A", "side": "side", "topic": "Flat in Rome", "long": "weeks"}
-        self.answers |= {"compare": "different"} | answers
+        self.answers |= {"compare": "different", "secret": "safe"} | answers
         self.asked: list[str] = []
+        self.tools: set[str] = set()
         self.texts: list[str] = []
         self.is_broken = False
         self.first_tool = "read_page"
@@ -69,6 +72,7 @@ class Judge:
     ) -> ModelResponse:
         if self.is_broken:
             raise ModelError("offline")
+        self.tools |= {tool.name for tool in tools}
         questions = {
             KIND: "kind",
             SIDE_REMARK: "side",
@@ -76,6 +80,7 @@ class Judge:
             HOW_LONG: "long",
             COMPARE: "compare",
             WHOLE_CHAT: "whole",
+            JUDGE: "secret",
         }
         name = questions.get(messages[0].content, "chat")
         text = self.answers.get(name, "OK")
@@ -100,13 +105,14 @@ class Setup:
         self.untrusted: list[str] = []
         self.wanted = True
         noticer = Noticer(self.model, lambda: self.wanted)
-        self.reviewer = Reviewer(self.book, noticer, self.store, self.untrusted.__contains__)
+        judge = SecretJudge(self.model)
+        self.reviewer = Reviewer(self.book, noticer, self.store, self.untrusted.__contains__, judge)
         self.agent = Agent(self.model, self.store, system_prompt="Be brief.", memory=self.book)
 
     def chat(self, *said: str, context: Context | None = None) -> Context:
         context = context or self.agent.new_context()
         for text in said:
-            self.reviewer.save_request(text, context.id)
+            self.reviewer.before_request(text, context)
             self.agent.run(text, context)
             self.reviewer.mark(context)
         return context
@@ -167,6 +173,15 @@ def test_what_matters_in_a_chat_is_saved_in_the_words_of_the_user() -> None:
     assert memory.check_on is not None
     assert (memory.check_on - TODAY).days == 14
     assert not setup.reviewer.has_work
+
+
+def test_what_may_be_a_secret_is_not_noticed() -> None:
+    setup = Setup(secret="secret")  # noqa: S106
+    setup.chat(*FLAT)
+
+    assert setup.reviewer.review() == []
+    assert setup.texts == []
+    assert "The note: We have a dog." in setup.model.texts[-1]
 
 
 @pytest.mark.parametrize("said", [FLAT[1:], ("Hi", "How do I boil an egg?", "And two?")])
@@ -270,7 +285,9 @@ def test_a_review_that_stops_is_done_the_next_time() -> None:
 
     # As after a crash: another reviewer, with the same files.
     setup.model.is_broken = False
-    other = Reviewer(setup.book, Noticer(setup.model), setup.store, lambda _: False)
+    other = Reviewer(
+        setup.book, Noticer(setup.model), setup.store, lambda _: False, SecretJudge(setup.model)
+    )
     assert len(other.review()) == 1
 
 
@@ -303,17 +320,21 @@ def test_a_chat_with_text_of_others_saves_only_what_the_user_asks(is_untrusted: 
     assert not any("boat" in text for text in setup.texts)
 
 
-def test_a_search_in_the_memory_is_not_text_of_others() -> None:
+@pytest.mark.parametrize("kind", ["memory", "outside"])
+def test_only_the_label_says_that_a_result_is_not_text_of_others(kind: ToolKind) -> None:
     setup = Setup()
-    search = make_tool(lambda: "We have a boat.", name=MEMORY_SEARCH, description="Search")
-    setup.agent = Agent(setup.model, setup.store, system_prompt="Be brief.", tools=[search])
+    search = make_tool(lambda: "We have a boat.", name=MEMORY_SEARCH, description="S", kind=kind)
+    own, others = ([search], []) if kind == "memory" else ([], [search])
+    setup.agent = Agent(
+        setup.model, setup.store, system_prompt="Be brief.", tools=others, memory_tools=own
+    )
     setup.model.first_tool = MEMORY_SEARCH
     context = setup.chat("Read the page", *FLAT)
     setup.untrusted.append(context.id)
 
     setup.reviewer.review()
 
-    assert "We have a dog." in setup.texts
+    assert ("We have a dog." in setup.texts) == (kind == "memory")
 
 
 LARGE = [
@@ -325,34 +346,46 @@ LARGE = [
 ]
 
 
+def written(*items: tuple[str, list[int]], **more: object) -> str:
+    memories = [{"text": text, "from": numbers} for text, numbers in items]
+    return json.dumps({"memories": memories} | more)
+
+
 @pytest.mark.parametrize(
     ("reply", "saved", "days"),
     [
         (
-            '{"choose": [1, 4], "topic": "Oslo", "days": 90}',
-            ["We're moving to Oslo.", "We have two cats."],
+            written(("Moves to Oslo", [1]), ("Has two cats", [4]), topic="Oslo", days=90),
+            [("Moves to Oslo", "We're moving to Oslo."), ("Has two cats", "We have two cats.")],
             90,
         ),
         (
-            'Sure:\n```json\n{"choose": [4, 99, 0, 4], "days": 9999}\n```',
-            ["We have two cats."],
+            f"Sure:\n```json\n{written(('Moves with two cats', [4, 99, 0, 1]), days=9999)}\n```",
+            [("Moves with two cats", "We're moving to Oslo.\nWe have two cats.")],
             180,
         ),
-        ('{"choose": [], "topic": "", "days": 60}', None, 0),
-        ('{"choose": "all of them"}', None, 0),
+        (written(("Is a king", []), ("Is a king", [99]), (" ", [1]), ("x" * 301, [1])), None, 0),
+        (written(("The PIN is 4471", [1])), None, 0),
+        (written(), None, 0),
+        ('{"memories": "all of them"}', None, 0),
+        ('{"memories": [{"text": "Has two cats"}]}', None, 0),
         ("We have two cats.", None, 0),
         ("} {", None, 0),
         ("", None, 0),
     ],
 )
-def test_a_large_model_chooses_from_the_whole_chat(
-    reply: str, saved: list[str] | None, days: int
+def test_a_large_model_writes_memories_from_the_whole_chat(
+    reply: str, saved: list[tuple[str, str]] | None, days: int
 ) -> None:
     model = Judge(whole=reply)
 
-    found = WholeChatNoticer(model).notice(LARGE)
+    noticed = WholeChatNoticer(model, today=Clock()).notice(
+        LARGE, saved=[Found(text="Pays 900", source="")]
+    )
 
     assert model.asked == ["whole"]
+    assert "Today is 2026-12-30." in model.texts[0]
+    assert "Already saved:\n- Pays 900\n" in model.texts[0]
     listed = model.texts[0].partition("Sentences:\n")[2]
     assert listed.split("\n") == [
         "1. We're moving to Oslo.",
@@ -360,28 +393,29 @@ def test_a_large_model_chooses_from_the_whole_chat(
         "3. Is it cold there?",
         "4. We have two cats.",
     ]
-    assert (list(found.sentences) if found else None) == saved
-    assert (found.days if found else 0) == days
+    assert ([(f.text, f.source) for f in noticed.found] if noticed else None) == saved
+    assert (noticed.days if noticed else 0) == days
 
 
 def test_a_large_model_cannot_fill_the_memory() -> None:
-    model = Judge(whole=f'{{"choose": {list(range(1, 10))}}}')
+    model = Judge(whole=written(*[(f"Needs {n} rooms", [n]) for n in range(1, 10)]))
 
-    found = WholeChatNoticer(model).notice([f"We need {n} rooms." for n in range(9)])
+    noticed = WholeChatNoticer(model).notice([f"We need {n} rooms." for n in range(9)])
 
-    assert found is not None
-    assert len(found.sentences) == MOST_SENTENCES
+    assert noticed is not None
+    assert len(noticed.found) == MOST_SENTENCES
 
 
-def test_a_large_model_only_chooses_from_new_messages() -> None:
-    model = Judge(whole='{"choose": [1], "topic": "Oslo"}')
+def test_a_large_model_only_writes_about_new_messages() -> None:
+    model = Judge(whole=written(("Has two cats", [1]), topic="My password is x"))
 
-    found = WholeChatNoticer(model).notice(LARGE, seen=4)
+    noticed = WholeChatNoticer(model).notice(LARGE, seen=4)
 
-    assert found is not None
-    assert found.sentences == ("We have two cats.",)
+    assert noticed is not None
+    assert [f.source for f in noticed.found] == ["We have two cats."]
+    assert noticed.topic == ""
     assert "We're moving to Oslo" in model.texts[0]
-    assert WholeChatNoticer(model).notice(LARGE[:2]) is None
+    assert WholeChatNoticer(model).notice(LARGE[:1]) is None
 
 
 def test_a_saved_memory_is_replaced_or_known_already() -> None:
@@ -485,7 +519,7 @@ def in_terminal(
     tmp_path: Path,
     model: Judge,
     *lines: str | None,
-    options: Sequence[str] = (),
+    options: Sequence[str] = ("--small-model",),
 ) -> None:
     terminal = Terminal(*lines)
     monkeypatch.delenv(DATABASE_VARIABLE, raising=False)
@@ -513,8 +547,12 @@ def test_the_terminal_saves_in_a_pause_and_uses_it_in_another_chat(
     assert model.texts[-1] == "Hello"
 
 
+@pytest.mark.parametrize("options", [["--small-model"], []])
 def test_text_from_a_pipe_is_not_remembered(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    options: list[str],
 ) -> None:
     model = Judge()
     terminal = Terminal(*FLAT, "Remember that I like tea")
@@ -522,26 +560,29 @@ def test_text_from_a_pipe_is_not_remembered(
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     monkeypatch.setattr("builtins.input", terminal.input)
 
-    assert main(["--logs", str(tmp_path), "--keys", str(tmp_path / "none")], model) == 0
+    assert main(["--logs", str(tmp_path), "--keys", str(tmp_path / "none"), *options], model) == 0
 
     assert set(model.asked) == {"chat"}
+    assert "memory_save" not in model.tools
     assert "Remembered" not in capsys.readouterr().out
 
 
-def test_the_large_model_option(
+def test_a_large_model_is_the_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    model = Judge(whole='{"choose": [2], "topic": "Flat"}')
+    model = Judge(whole=written(("Has a dog", [4]), topic="Flat"))
 
-    in_terminal(monkeypatch, tmp_path, model, *FLAT, options=["--large-model"])
+    in_terminal(monkeypatch, tmp_path, model, *FLAT, None, "/memories 1", options=[])
 
-    assert "Remembered (Flat): I'm so bored today" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Remembered (Flat): Has a dog  (/forget 1)" in out
+    assert 'You said: "We have a dog."' in out
     assert "kind" not in model.asked
 
 
-@pytest.mark.parametrize("is_large", [True, False])
+@pytest.mark.parametrize("is_small", [True, False])
 def test_the_options_reach_the_agent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_large: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_small: bool
 ) -> None:
     asked: list[tuple[str, str]] = []
 
@@ -551,6 +592,7 @@ def test_the_options_reach_the_agent(
             asked.append((url, name))
 
     monkeypatch.delenv(DATABASE_VARIABLE, raising=False)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("jarvis_harness.cli.ApiEmbedder", Embedder)
     model = FakeModel(answer("OK"))
 
@@ -562,27 +604,31 @@ def test_the_options_reach_the_agent(
     book.remember("I live in Rome")
     book.remember("I live in Oslo")
     book.replace(1, 2)
-    urls = ["--url", "http://a", "--embedding-url", "http://b", "--embedding-model", "m"]
+    urls = ["--url", "http://a", "--model", "x", "--embedding-model", "m"]
     options = ["--logs", str(tmp_path), "--keys", str(tmp_path / "none"), *urls]
 
-    main(["Hi", *options, *(["--large-model"] if is_large else [])])
+    main(["Hi", *options, *(["--small-model"] if is_small else [])])
 
-    assert asked == [("http://b", "m")]
-    assert model.tools == [("memory_search",) if is_large else ()]
+    # The embeddings stay on this computer.
+    assert asked == [("http://127.0.0.1:11434/v1", "m")]
+    assert model.tools == [() if is_small else ("memory_search", "memory_save")]
 
 
 def test_memory_can_be_off(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.delenv(DATABASE_VARIABLE, raising=False)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     logs = ["--logs", str(tmp_path), "--keys", str(tmp_path / "none")]
-    main(["Remember that I like tea", *logs], FakeModel(answer("OK")))
+    model = FakeModel(answer("safe"), answer("OK"))
+    main(["Remember that I like tea", "--small-model", *logs], model)
     assert "Remembered: I like tea" in capsys.readouterr().err
 
     model = FakeModel(answer("OK"))
     main(["Remember that I like jazz", "--no-memory", *logs], model)
 
     assert "Remembered" not in capsys.readouterr().err
+    assert model.tools == [()]
     assert not any("tea" in message.content for message in model.requests[0])
 
 

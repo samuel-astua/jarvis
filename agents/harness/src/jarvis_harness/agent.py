@@ -16,7 +16,7 @@ from jarvis_harness.compaction import DEFAULT_SHARES, Budget, Compactor, Shares
 from jarvis_harness.context import Context, Reduction, Summary
 from jarvis_harness.events import EVENT_VERSION, Event, EventStore, EventType, StoreError
 from jarvis_harness.history import History, RunState, restore
-from jarvis_harness.memory import MEMORY_SEARCH, MORE, Recalled, make_search
+from jarvis_harness.memory import MEMORY_SEARCH, MORE, Recalled
 from jarvis_harness.messages import (
     Message,
     Record,
@@ -125,8 +125,6 @@ class Recall(Protocol):
 
     def recall(self, query: str, most_bytes: int) -> Recalled: ...
 
-    def search(self, query: str) -> str: ...
-
 
 class Agent:
     """Answers requests with a model and a set of tools.
@@ -146,14 +144,15 @@ class Agent:
         owner: Owner | None = None,
         shares: Shares = DEFAULT_SHARES,
         memory: Recall | None = None,
-        can_search_memory: bool = False,
+        memory_tools: Sequence[Tool] = (),
     ) -> None:
-        """`can_search_memory` gives the model a tool, for when not all memories were sent."""
+        """`memory_tools` are part of the agent, and are there even if no other tool is."""
+        if any(tool.kind != "memory" for tool in memory_tools):
+            raise ValueError("Only a tool of the memory can skip the tool gateway.")
         self._model = model
         self._store = store
         self._system_prompt = system_prompt
-        own = [make_search(memory.search)] if memory and can_search_memory else []
-        self._toolbox = Toolbox(tools, tool_timeout_seconds, owner, own)
+        self._toolbox = Toolbox(tools, tool_timeout_seconds, owner, memory_tools)
         self._limits = limits
         self._shares = shares
         self._memory = memory
@@ -322,14 +321,17 @@ class _Run:
         budget = Budget(limits, self._shares)
         memories = self._recalled = self._recalled or self._recall(budget)
         # A search is only useful if something was left out.
-        tools = [t for t in self._toolbox.tools if t.name != MEMORY_SEARCH or memories.has_more]
+        tools = [t for t in self._toolbox.tools if not _is_search(t) or memories.has_more]
         if not self._make_space(limits, budget, tools):
             return False
 
         messages = self._context.sent
         if problem:
+            names = ", ".join(tool.name for tool in tools)
+            others = f" Only {names} can still be used." if names else ""
             messages = _with_instructions(
-                messages, f"{problem} If the request needs a tool, tell the user this."
+                messages,
+                f"{problem}{others} If the request needs another tool, tell the user this.",
             )
         # The messages are not saved again: they follow from the events before this one.
         size, tools_size = request_size(messages, tools), request_size((), tools)
@@ -367,7 +369,7 @@ class _Run:
             query = "\n".join(said[-2:])  # "And there?" only makes sense with the one before.
             recalled = self._memory.recall(query, self._context.meter.bytes(budget.memories))
         text = recalled.text
-        if recalled.has_more and any(t.name == MEMORY_SEARCH for t in self._toolbox.tools):
+        if recalled.has_more and any(_is_search(t) for t in self._toolbox.tools):
             text = f"{text}\n{MORE}" if text else MORE
         self._context.set_memories(request, text)
         return recalled
@@ -401,7 +403,10 @@ class _Run:
             self._record(
                 EventType.TOOL_STARTED, call.model_dump(mode="json") | {"request_id": request_id}
             )
-        with closing(self._toolbox.run(calls, self._history.request_id, self._context.id)) as news:
+        results = self._toolbox.run(
+            calls, self._history.request_id, self._context.id, self._context.messages
+        )
+        with closing(results) as news:
             for item in news:
                 type_ = (
                     EventType.TOOL_FINISHED
@@ -488,6 +493,10 @@ class _Run:
         with _ctrl_c_waits():
             self._store.write(event)
             self._history.apply(event)
+
+
+def _is_search(tool: Tool) -> bool:
+    return tool.kind == "memory" and tool.name == MEMORY_SEARCH
 
 
 def _space_notice(state: RunState) -> str:
