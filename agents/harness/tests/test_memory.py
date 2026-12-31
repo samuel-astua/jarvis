@@ -17,6 +17,8 @@ from jarvis_harness.events import EventType, StoreError
 from jarvis_harness.events import MemoryStore as MemoryEvents
 from jarvis_harness.gateway import Approvals
 from jarvis_harness.memory import (
+    MORE,
+    MOST_FOUND,
     USED_KEYWORDS,
     Memories,
     MemoryBook,
@@ -25,10 +27,11 @@ from jarvis_harness.memory import (
     MemoryProblem,
     MemoryStore,
     Recalled,
+    make_search,
 )
-from jarvis_harness.model import ModelError, ModelLimits
+from jarvis_harness.model import ModelError, ModelLimits, ModelResponse
 from jarvis_harness.postgres import PostgresMemories, PostgresStore
-from jarvis_harness.tools import tool
+from jarvis_harness.tools import Tool, Toolbox, ToolsUnavailableError, tool
 
 TODAY = date(2026, 12, 30)  # A Wednesday.
 
@@ -470,6 +473,9 @@ def test_memories_are_searched_once_for_each_request_with_the_message_before_it(
             searched.append(query)
             return Recalled(ids=(1,), text="[About the user]", notice="Slowly.")
 
+        def search(self, query: str) -> str:
+            raise AssertionError(query)
+
     ping = tool(lambda: "pong", name="ping", description="Ping")
     model = FakeModel(answer("a"), answer("b"), ask_tools(call("ping")), answer("c"))
     agent = Agent(model, MemoryEvents(), system_prompt="Be brief.", tools=[ping], memory=Spy())
@@ -480,6 +486,94 @@ def test_memories_are_searched_once_for_each_request_with_the_message_before_it(
     assert searched == ["one", "one\ntwo", "two\nthree"]
     assert response.notice == "Slowly."
     assert model.requests[3][5].content == "[About the user]"  # Still before the request.
+
+
+def test_the_search_finds_what_was_left_out_and_what_was_true_before() -> None:
+    clock = Clock()
+    book = make_book(WordEmbedder(), clock)
+    fill(book)
+    book.remember("I work in Rome")
+    book.remember("I work in Oslo")
+    book.replace(31, 32)
+    book.notice(["We work on a boat"], "boat", "chat", 14)
+    clock.today += timedelta(days=14)
+
+    found = book.search("trabajo").split("\n")
+
+    assert found[0] == f"- I work in Rome ({book.read().items[31].day}, no longer true)"
+    assert "I work in Oslo" in found[1]
+    assert len(found) == MOST_FOUND
+    assert not any("boat" in line for line in found)  # The user must first say if it is true.
+    assert not any(memory.vector for memory in book.read().items.values())
+
+
+def test_the_search_works_with_keywords_and_can_find_nothing() -> None:
+    book = make_book()
+    book.remember("I have a dog")
+    book.remember("I like tea")
+    book.set_always(2, on=True)
+
+    assert "dog" in book.search("Which dog?")
+    assert "tea" not in book.search("Which dog?")
+    assert book.search("boat") == "Nothing found."
+
+
+def run_with_search(
+    book: MemoryBook, *replies: ModelResponse, can_search: bool = True
+) -> FakeModel:
+    model = FakeModel(*replies)
+    model.server_limits = ModelLimits(context_tokens=6000)
+    events = MemoryEvents()
+    agent = Agent(
+        model, events, system_prompt="Be brief.", memory=book, can_search_memory=can_search
+    )
+    agent.run("What is my dog called?")
+    return model
+
+
+def test_the_model_can_search_if_something_was_left_out() -> None:
+    book = make_book(WordEmbedder())
+    fill(book, 100)
+    book.remember("Mi perro se llama Rex")
+    question = call("memory_search", '{"query": "dog"}')
+
+    model = run_with_search(book, ask_tools(question), answer("Rex"))
+
+    assert model.tools == [("memory_search",), ("memory_search",)]
+    assert MORE in model.requests[0][1].content
+    assert "Mi perro se llama Rex" in model.requests[1][-1].content
+
+
+def test_the_model_gets_no_search_without_a_reason() -> None:
+    book = make_book(WordEmbedder())
+    book.remember("I have a dog")
+    everything = run_with_search(book, answer("OK"))
+    assert everything.tools == [()]
+    assert MORE not in everything.requests[0][1].content
+
+    fill(book, 100)
+    without = run_with_search(book, answer("OK"), can_search=False)
+    assert without.tools == [()]
+    assert MORE not in without.requests[0][1].content
+    assert run_with_search(book, answer("OK")).tools == [("memory_search",)]
+
+
+def test_the_search_is_there_even_if_other_tools_are_not() -> None:
+    class Away:
+        def tools(self) -> Sequence[Tool]:
+            if is_away:
+                raise ToolsUnavailableError("offline")
+            return [tool(lambda: "", name="ping", description="Ping")]
+
+    book = make_book()
+    toolbox = Toolbox(Away(), own=[make_search(book.search)])
+    is_away = False
+    toolbox.refresh()
+    assert [t.name for t in toolbox.tools] == ["ping", "memory_search"]
+    is_away = True
+    with pytest.raises(ToolsUnavailableError):
+        toolbox.refresh()
+    assert [t.name for t in toolbox.tools] == ["memory_search"]
 
 
 def test_memories_get_only_their_share_of_a_small_context() -> None:

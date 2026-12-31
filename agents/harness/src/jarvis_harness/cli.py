@@ -28,7 +28,7 @@ from jarvis_harness.history import ChatSummary, summarize
 from jarvis_harness.memory import MemoryBook, MemoryFiles, MemoryStore
 from jarvis_harness.messages import ToolCall, format_messages
 from jarvis_harness.model import ChatCompletionsModel, Model, ModelInfo
-from jarvis_harness.noticing import Noticer
+from jarvis_harness.noticing import Noticer, WholeChatNoticer
 from jarvis_harness.postgres import PostgresMemories, PostgresStore
 from jarvis_harness.prompt import TerminalPrompt
 from jarvis_harness.reviewing import Reviewer
@@ -37,6 +37,7 @@ from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS, ToolsUnavailableError
 PAUSE_SECONDS = 120.0  # Then the agent looks for things to remember.
 MOST_QUESTIONS = 3  # About old memories, at the start of a chat.
 DATABASE_VARIABLE = "JARVIS_DATABASE_URL"
+KEY_VARIABLE = "JARVIS_MODEL_KEY"  # Never an option, which other programs could see.
 DEFAULT_KEYS = Path("../../services/tool-gateway/state/keys")
 
 
@@ -45,7 +46,8 @@ def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
         prog="agent",
         description="Talk to the agent.",
         epilog=f"Chats are saved in files. To save them in Postgres, set {DATABASE_VARIABLE} "
-        "to its address, for example postgresql:///jarvis",
+        "to its address, for example postgresql:///jarvis. "
+        f"If the model server needs a key, set {KEY_VARIABLE}.",
     )
     parser.add_argument("question", nargs="?", help="leave it out to start a chat")
     parser.add_argument("--model", default="lfm3:1.7b", help="default: %(default)s")
@@ -104,6 +106,17 @@ def main(argv: Sequence[str] | None = None, model: Model | None = None) -> int:
         metavar="NAME",
         help="finds memories, default: %(default)s",
     )
+    parser.add_argument(
+        "--embedding-url",
+        metavar="URL",
+        help="server of the embedding model, default: the same as --url",
+    )
+    parser.add_argument(
+        "--large-model",
+        action="store_true",
+        help="for a model that is good with tools and long texts: it judges a whole chat at once "
+        "to find what to remember, and can search the memories",
+    )
     parser.add_argument("--steps", action="store_true", help="show every message of each run")
     parser.add_argument(
         "--version", action="version", version=f"agent {version('jarvis-agentic-harness')}"
@@ -135,15 +148,20 @@ def _run(
         _show_chats(_saved_chats(store))
         return 0
     user = Approvals(options.gateway, options.keys, options.user)
-    embedder = None if model else ApiEmbedder(options.url, options.embedding_model)
+    embedder = (
+        None
+        if model
+        else ApiEmbedder(options.embedding_url or options.url, options.embedding_model)
+    )
     book = None if options.no_memory else MemoryBook(memories, options.user, embedder)
     if options.question and (shown := run_command(options.question.strip(), user, memory=book)):
         print(shown)
         return 0
     info = ModelInfo(name=options.model, base_url=options.url, context_tokens=options.context)
-    model = model or ChatCompletionsModel(info)
+    model = model or ChatCompletionsModel(info, key=os.environ.get(KEY_VARIABLE, ""))
+    noticer = WholeChatNoticer if options.large_model else Noticer
     reviewer = book and Reviewer(
-        book, Noticer(model, is_wanted=lambda: not _is_typing()), store, user.is_untrusted
+        book, noticer(model, is_wanted=lambda: not _is_typing()), store, user.is_untrusted
     )
     agent = create_agent(
         model,
@@ -153,6 +171,7 @@ def _run(
         tool_timeout_seconds=options.tool_timeout,
         limits=RunLimits(seconds=options.max_seconds, tokens=options.max_tokens),
         memory=book,
+        can_search_memory=options.large_model,
     )
     _warn_about_auto_mode(user)
     context = None

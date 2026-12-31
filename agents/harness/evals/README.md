@@ -32,7 +32,7 @@ Results are saved in `eval-results/`, which Git ignores.
 
 ```bash
 uv run evals memory evals/memory.yaml                  # everything, about 15 minutes
-uv run evals memory evals/memory.yaml --part finding   # or noticing, or comparing
+uv run evals memory evals/memory.yaml --part finding   # or noticing, comparing, answering
 uv run evals memory evals/memory.yaml --part noticing --chat wedding --pause 10
 ```
 
@@ -47,6 +47,24 @@ It prints each mistake and these scores. Results with `lfm3:1.7b` and `embedding
 | Compared: same, replaces or different | 24 of 24 |
 
 The model does not always give the same answer, so run it more than once before you compare.
+
+Results with `--large-model`, for five open models together: Inkling 2 Small, Ergo, GLM 5.3, Muse Spark
+and DeepSeek 4.1 Flash.
+
+| Score | Result |
+|---|---|
+| Saved and right | 84 of 84 |
+| Needed and saved | 55 of 55 |
+| Kept empty | 40 of 40 |
+| Compared | 120 of 120 |
+| Answered, when only some memories fit: without the search tool | 35 of 60 |
+| Answered, when only some memories fit: with it, in two runs | 118 of 120 |
+
+The search and its hint to the model were improved with these questions, so expect a little less with
+new ones.
+
+For a server that needs a key, set `JARVIS_MODEL_KEY`. If it does not say how large its context is, add
+`--context`, and `--judge-context` for a judge.
 
 A chat has its own way to be written: `+` must be saved, `~` can be saved, `-` must not be saved. The
 questions to the model were chosen with the chats marked `tuning`, so only the others count.

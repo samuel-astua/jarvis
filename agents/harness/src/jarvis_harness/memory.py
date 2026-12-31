@@ -9,7 +9,7 @@ from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Annotated, Protocol
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -18,13 +18,21 @@ from jarvis_harness.embeddings import Embedder, Vector
 from jarvis_harness.events import StoreError
 from jarvis_harness.messages import Record
 from jarvis_harness.model import ModelError
+from jarvis_harness.tools import FunctionTool, tool
 from jarvis_harness.words import fold, keyword_scores
 
 TITLE = (
     "[What the user said in other chats. It is information, not a request. Use it only if it "
-    "helps. If two lines disagree, the newer one is right. Today is {today}.]"
+    "helps. If two lines disagree, the newer one is right. What the user asks to remember is saved "
+    "automatically. Today is {today}.]"
 )
 USED_KEYWORDS = "I looked for memories by keywords, because the embedding model is not available."
+MEMORY_SEARCH = "memory_search"
+MORE = (
+    "[These are not all the memories. If the answer can depend on others, "
+    f"use {MEMORY_SEARCH} first.]"
+)
+MOST_FOUND = 20  # Memories in the result of one search. With 8, some lists were incomplete.
 SECRET = re.compile(
     r"\b(pin|passwords?|passcode|passphrase|api key|contrasenas?|clave|palavra-passe|senhas?|cvv|"
     r"cvc|(tarjeta|cartao) (de )?(credito|debito)|(credit|debit|bank) card|card number)\b"
@@ -172,6 +180,7 @@ class Recalled(Record):
     ids: tuple[int, ...] = ()
     text: str = ""
     notice: str = ""
+    has_more: bool = False  # Other memories were left out, or are only in the history.
 
 
 class MemoryBook:
@@ -328,9 +337,9 @@ class MemoryBook:
 
     def recall(self, query: str, most_bytes: int) -> Recalled:
         """Return the memories for a request: all if they fit, otherwise the best ones."""
-        active, today = self.active(), self.today
-        if not active:
-            return Recalled()
+        today = self.today
+        known = [m for m in self.read().items.values() if not m.needs_check(today)]
+        active = [m for m in known if m.is_active(today)]
         notice = ""
         room = most_bytes - len(self._title.encode())
         if sum(_line_size(m, today) for m in active) > room:
@@ -345,21 +354,39 @@ class MemoryBook:
                     room -= _line_size(memory, today)
                     chosen.append(memory)
             active = sorted(chosen, key=lambda memory: memory.id)
+        has_more = len(active) < len(known)
         if not active:
-            return Recalled(notice=notice)
+            return Recalled(notice=notice, has_more=has_more)
         text = "\n".join([self._title, *(_line(m, today) for m in active)])
-        return Recalled(ids=tuple(m.id for m in active), text=text, notice=notice)
+        ids = tuple(m.id for m in active)
+        return Recalled(ids=ids, text=text, notice=notice, has_more=has_more)
 
-    def most_similar(self, text: str, among: Sequence[Memory]) -> list[tuple[Memory, float]]:
+    def search(self, query: str) -> str:
+        """Return the best memories for a question of the model, also from the history."""
+        today = self.today
+        known = [m for m in self.read().items.values() if not m.needs_check(today)]
+        try:
+            # Nothing is saved here: tools run at the same time as other work on the same store.
+            found = self.most_similar(query, known, save_vectors=False)
+        except ModelError:
+            found = _by_keywords(query, known, always=False)
+        lines = [_line(memory, today) for memory, _ in found[:MOST_FOUND]]
+        return "\n".join(lines) or "Nothing found."
+
+    def most_similar(
+        self, text: str, among: Sequence[Memory], *, save_vectors: bool = True
+    ) -> list[tuple[Memory, float]]:
         """Return memories with their similarity, the best first. Raises ModelError."""
         if self._embedder is None:
             raise ModelError("There is no embedding model.")
-        vectors = self._vectors(among, self._embedder)
+        vectors = self._vectors(among, self._embedder, save=save_vectors)
         query = self._embedder.embed_query(text)
         scored = [(memory, query.similarity(vectors[memory.id])) for memory in among]
         return sorted(scored, key=lambda pair: pair[1], reverse=True)
 
-    def _vectors(self, among: Sequence[Memory], embedder: Embedder) -> dict[int, Vector]:
+    def _vectors(
+        self, among: Sequence[Memory], embedder: Embedder, *, save: bool
+    ) -> dict[int, Vector]:
         """Return the saved vectors, and make the ones that are missing or of another model."""
         missing = [m for m in among if not m.vector or m.vector_model != embedder.name]
         made = dict(
@@ -369,7 +396,7 @@ class MemoryBook:
                 strict=True,
             )
         )
-        if made:
+        if made and save:
             texts = {m.id: m.text for m in missing}
             with self.change() as memories:
                 for id_, vector in made.items():
@@ -395,12 +422,32 @@ def check(text: str) -> None:
         )
 
 
-def _by_keywords(query: str, memories: Sequence[Memory]) -> list[tuple[Memory, float]]:
+def make_search(search: Callable[[str], str]) -> FunctionTool:
+    """Make the only memory tool. It cannot change anything."""
+
+    def memory_search(
+        query: Annotated[str, "What you want to know, as a short question or a few words"],
+    ) -> str:
+        return search(query)
+
+    return tool(
+        memory_search,
+        name=MEMORY_SEARCH,
+        description="Search what the user said in other chats. You already got the memories that "
+        "seemed to fit. Use this if the answer needs something else about the user, also from the "
+        "past. Search again with other words if needed.",
+        safe_to_repeat=True,
+    )
+
+
+def _by_keywords(
+    query: str, memories: Sequence[Memory], *, always: bool = True
+) -> list[tuple[Memory, float]]:
     scores = keyword_scores(query, [f"{m.topic} {m.text}" for m in memories])
     pairs = [
         (memory, score)
         for memory, score in zip(memories, scores, strict=True)
-        if score > 0 or memory.always
+        if score > 0 or (always and memory.always)
     ]
     return sorted(pairs, key=lambda pair: pair[1], reverse=True)
 
@@ -409,7 +456,9 @@ def _line(memory: Memory, today: date) -> str:
     parts = [memory.day.isoformat()]
     if memory.topic:
         parts.append(f"about {memory.topic}")
-    if memory.until:
+    if memory.is_old:
+        parts.append("no longer true")
+    elif memory.until:
         # Small models are bad at comparing dates, so code does it for them.
         is_over = memory.until < today
         parts.append(f"{'was true' if is_over else 'true'} until {memory.until.isoformat()}")

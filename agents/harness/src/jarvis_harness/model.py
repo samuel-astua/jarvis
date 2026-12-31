@@ -68,14 +68,17 @@ class Model(Protocol):
 class ChatCompletionsModel:
     """A model behind an OpenAI-style API, such as Ollama."""
 
-    def __init__(self, info: ModelInfo, transport: httpx.BaseTransport | None = None) -> None:
-        self.info = info
+    def __init__(
+        self, info: ModelInfo, transport: httpx.BaseTransport | None = None, *, key: str = ""
+    ) -> None:
+        self.info = info  # Without the key, because this is saved with every chat.
         # trust_env=False keeps proxy settings from sending local traffic elsewhere.
         self._client = httpx.Client(
             base_url=info.base_url,
             timeout=info.timeout_seconds,
             transport=transport,
             trust_env=False,
+            headers={"Authorization": f"Bearer {key}"} if key else {},
         )
 
     def limits(self) -> ModelLimits:
@@ -208,6 +211,7 @@ class _ApiToolCall(BaseModel):
 class _ApiMessage(BaseModel):
     content: str | None = None
     reasoning: str | None = None
+    reasoning_content: str | None = None  # The name that other servers use.
     tool_calls: list[_ApiToolCall] | None = None
 
 
@@ -236,7 +240,7 @@ def _response_from_api(reply: _ApiReply) -> ModelResponse:
     return ModelResponse(
         message=AssistantMessage(
             content=choice.message.content or "",
-            reasoning=choice.message.reasoning or "",
+            reasoning=choice.message.reasoning or choice.message.reasoning_content or "",
             tool_calls=tuple(
                 ToolCall(id=id_, name=call.function.name, arguments=call.function.arguments)
                 for id_, call in zip(ids, calls, strict=True)

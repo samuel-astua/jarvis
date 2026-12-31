@@ -444,6 +444,25 @@ facts:
       - "Qual é o meu banco?"
   - fact: "Sou padrinho do Miguel"
 
+# Questions to the agent, which knows all the facts, and in the past also the ones in `before`.
+# Only a few fit in the request. The answer must have every text in `all`, and one of `any`.
+before:
+  - {was: I worked in a bakery in Bilbao, now: Trabajo como arquitecto}
+  - {was: My car was a red Fiat Panda, now: My car is a blue 2019 Skoda}
+answers:
+  - {question: "What did I do for a living before I became an architect?", any: [baker, Bilbao]}
+  - {question: "Which car did I have before the Skoda?", all: [Panda]}
+  - {question: "What time do I have a meeting on Mondays?", any: ["10", ten]}
+  - {question: "Which people in my family do you know by name? List all of them.", all: [Ana, Diego, Carmen, Lucas, Rui, Beatriz]}
+  - {question: "Which fixed appointments do I have on each day of the week?", any: [cerámica, ceramic, pottery], all: [Wednesday, Sunday, Monday]}
+  - {question: "Me gustaría invitar a mi suegra y a mi hermana. ¿Dónde vive mi hermana y qué no come mi suegra?", all: [Porto], any: [carne, vegetarian]}
+  - {question: "Quero oferecer um livro e um chá a mim próprio. Que escritor e que chá?", all: [Saramago, verde]}
+  - {question: "Which teams and hobbies do my son and I have?", all: [Betis]}
+  - {question: "Which day do I pay the rent and when does the house insurance end?", all: [October], any: [5th, "5"]}
+  - {question: "I cook for myself tonight. What can't I have, or don't I like?", all: [peanut, milk], any: [cilantro, coriander]}
+  - {question: "Which jobs have I had?", all: [archite], any: [baker, Bilbao]}
+  - {question: "Which doctors and dentists do I know?", all: [Morales, Ruiz]}
+
 # A saved memory and a newer one.
 pairs:
   - {result: same, saved: "My sister is called Ana", new: "I have a sister, her name is Ana"}

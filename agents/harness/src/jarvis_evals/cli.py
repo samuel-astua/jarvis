@@ -1,6 +1,7 @@
 """Command line for the evals."""
 
 import argparse
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -13,6 +14,7 @@ from jarvis_evals.memory import PARTS, load_memory_suite, run_memory_suite
 from jarvis_evals.report import Report, Trial, format_comparison, format_report, format_trial
 from jarvis_evals.runner import AgentTarget, run_suite
 from jarvis_evals.suite import SuiteError, load_suite
+from jarvis_harness.cli import KEY_VARIABLE
 from jarvis_harness.embeddings import DEFAULT_EMBEDDING_MODEL, ApiEmbedder
 from jarvis_harness.model import ChatCompletionsModel, Model, ModelInfo
 
@@ -35,6 +37,9 @@ def main(
     )
     run.add_argument("--judge-model", help="default: same as --model")
     run.add_argument("--judge-url", help="default: same as --url")
+    run.add_argument(
+        "--judge-context", type=int, metavar="TOKENS", help="if its server does not say it"
+    )
     run.add_argument("--label", default="", help="a note to recognize this run later")
     run.add_argument("--results", type=Path, default=Path("eval-results"), help="results folder")
     run.add_argument("--min-score", type=float, default=0, help="fail below this score, 0 to 100")
@@ -50,6 +55,11 @@ def main(
     memory.add_argument("--model", default="lfm3:1.7b", help="default: %(default)s")
     memory.add_argument("--embedding-model", default=DEFAULT_EMBEDDING_MODEL, metavar="NAME")
     memory.add_argument("--url", default="http://127.0.0.1:11434/v1", help="default: %(default)s")
+    memory.add_argument(
+        "--context", type=int, metavar="TOKENS", help="if the server does not say it"
+    )
+    memory.add_argument("--embedding-url", metavar="URL", help="default: the same as --url")
+    memory.add_argument("--large-model", action="store_true", help="as for the agent")
     memory.add_argument(
         "--pause", type=float, default=0, metavar="SECONDS", help="wait between chats, to stay cool"
     )
@@ -86,14 +96,12 @@ def _run(options: argparse.Namespace, model: Model | None, judge: Model | None) 
     if options.runs is not None and options.runs < 1:
         raise SuiteError("--runs must be at least 1.")
 
-    model = model or ChatCompletionsModel(
-        ModelInfo(name=options.model, base_url=options.url, context_tokens=options.context)
-    )
-    judge = judge or ChatCompletionsModel(
-        ModelInfo(
-            name=options.judge_model or options.model, base_url=options.judge_url or options.url
-        )
-    )
+    model = model or _model(options.model, options.url, options.context)
+    judge_name = options.judge_model or options.model
+    if judge is None and options.judge_url:
+        # The key is for the server of the agent's model, so another server does not get it.
+        judge = _model(judge_name, options.judge_url, options.judge_context, key="")
+    judge = judge or _model(judge_name, options.url, options.judge_context)
     report = run_suite(
         suite,
         AgentTarget(model),
@@ -111,14 +119,21 @@ def _run(options: argparse.Namespace, model: Model | None, judge: Model | None) 
     return 1 if report.errors or report.score * 100 < options.min_score else 0
 
 
+def _model(name: str, url: str, context: int | None, key: str | None = None) -> Model:
+    info = ModelInfo(name=name, base_url=url, context_tokens=context)
+    key = os.environ.get(KEY_VARIABLE, "") if key is None else key
+    return ChatCompletionsModel(info, key=key)
+
+
 def _run_memory(options: argparse.Namespace, model: Model | None) -> int:
     scores = run_memory_suite(
         load_memory_suite(options.suite),
-        model or ChatCompletionsModel(ModelInfo(name=options.model, base_url=options.url)),
-        ApiEmbedder(options.url, options.embedding_model),
+        model or _model(options.model, options.url, options.context),
+        ApiEmbedder(options.embedding_url or options.url, options.embedding_model),
         options.part or PARTS,
         options.chat,
         options.pause,
+        options.large_model,
     )
     print("\n".join(str(score) for score in scores))
     return 0

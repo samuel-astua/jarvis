@@ -176,6 +176,23 @@ tells you.
 
 The saved chat always has the complete messages. See [the decision](docs/adr/0011-long-chats.md).
 
+## Use a larger model
+
+Any server with an OpenAI-style API works. Most of them do not say how large the context is, so set it:
+
+```bash
+export JARVIS_MODEL_KEY=...   # only if the server needs a key. It is never saved
+uv run agent --url https://models.example/v1 --model NAME --context 128000 --large-model \
+  --embedding-url http://127.0.0.1:11434/v1
+```
+
+- Your messages, your memories and the results of tools go to that server.
+- **`--large-model`** is for a model that is good with tools and long texts. It reads a whole chat at once
+  to find what to remember, and it can search your memories when not all of them fit. Without
+  this option, the model gets many small questions instead, which small models answer better.
+- **`--embedding-url`** keeps the embedding model on your computer, for a server that has none.
+- Models that think need space for it. Use a context of at least 32,000 tokens.
+
 ## Memory
 
 The agent remembers things between chats, in your own words:
@@ -206,7 +223,8 @@ still true. Until you answer, it does not use it. Passwords, PINs and card numbe
 read untrusted text, unless you ask.
 
 Memories are in `agents/harness/logs/memory/`, or in Postgres with your chats, for each user.
-`--no-memory` turns all of this off. See [the decision](docs/adr/0012-memory-between-chats.md).
+With a larger model, add `--large-model` (see [Use a larger model](#use-a-larger-model)). `--no-memory`
+turns all of this off. See [the decision](docs/adr/0012-memory-between-chats.md).
 
 ## Limits and saved chats
 

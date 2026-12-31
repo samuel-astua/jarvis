@@ -21,6 +21,10 @@ chats:
   - {name: old, tuning: true, said: ["- We like tea."]}
 facts:
   - {fact: I work at night, questions: ["When do I work?"]}
+before: [{was: I work by day, now: I work at night}]
+answers:
+  - {question: "When do I work?", any: [night, noche], all: [ok]}
+  - {question: "How?", any: [day, "OK"]}
 pairs:
   - {result: same, saved: I have a dog, new: Tengo un perro}
   - {result: different, saved: I have a dog, new: I work at night}
@@ -39,6 +43,7 @@ def test_mistakes_are_counted_and_shown(tmp_path: Path, capsys: pytest.CaptureFi
         "Kept empty: 1 of 1",
         "Found in the best 5: 1 of 1",
         "Compared: 2 of 2",
+        "Answered: 1 of 2",
     ]
     out = capsys.readouterr().out
     assert "Saved and right: We like tea." in out

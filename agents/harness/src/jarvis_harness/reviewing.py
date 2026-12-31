@@ -7,7 +7,7 @@ from jarvis_harness.context import Context
 from jarvis_harness.dates import find_last_date
 from jarvis_harness.events import EventStore, StoreError
 from jarvis_harness.history import restore
-from jarvis_harness.memory import ChatState, Memory, MemoryBook, MemoryProblem
+from jarvis_harness.memory import MEMORY_SEARCH, ChatState, Memory, MemoryBook, MemoryProblem
 from jarvis_harness.model import ModelError
 from jarvis_harness.noticing import SMALLEST_CHAT, Noticer, Stopped, asked_to_remember
 from jarvis_harness.words import fold
@@ -83,7 +83,10 @@ class Reviewer:
             self._done(chat_id, seen)  # It was deleted, or another version saved it.
             return []
         said = _said(history.context)
-        used_tools = any(message.role == "tool" for message in history.context.messages)
+        used_tools = any(  # A search in the memory only returns the words of the user.
+            message.role == "tool" and message.name != MEMORY_SEARCH
+            for message in history.context.messages
+        )
         if used_tools and self._is_untrusted(chat_id):
             self._done(chat_id, len(said))
             return []

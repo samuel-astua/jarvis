@@ -5,8 +5,11 @@ rewritten, because small models change facts when they write them again. In test
 other ways to ask gave far worse results; see evals/memory.yaml before you change a question.
 """
 
+import json
 import re
 from collections.abc import Callable, Sequence
+
+from pydantic import BaseModel, Field
 
 from jarvis_harness.compaction import Budget
 from jarvis_harness.context import Meter
@@ -43,6 +46,27 @@ COMPARE = """Compare a saved fact with a new one about the same user. Answer wit
 - same: both say the same, also if the language is different
 - replaces: the new one makes the saved one wrong or outdated
 - different: both can be true together"""
+
+WHOLE_CHAT = """You decide what an assistant should remember from a chat, so that it helps the \
+user better in later chats. You get the messages of the user, and then the sentences that you can \
+choose, with numbers.
+
+Choose a sentence only if all of this is true:
+- It says something about the user's own plan, project or situation that goes on for weeks or \
+longer. This can also be work, or something the user makes.
+- The chat is about it. Remarks on the side are never chosen, not even serious ones: "My train is \
+late". A fact about health that is said once, such as "I'm allergic to nuts" while asking about a \
+cold, is also a remark: the user can ask to remember it.
+- It would still help in another chat, some weeks from now: a goal, a decision, a limit, a date or \
+a name.
+
+Do not choose requests to write or explain something, questions that add no new fact about the \
+user, problems of today, or things in a story, a translation or an example. Most short chats have \
+nothing. If in doubt, do not choose.
+
+Answer only with JSON:
+{"choose": [numbers, at most 5], "topic": "name of the plan or project in 2 to 4 words, in the \
+language of the user", "days": number of days after which to ask the user if it is still true}"""
 
 DAYS = {"weeks": 14, "months": 60, "years": 180}
 
@@ -82,6 +106,12 @@ class Noticed(Record):
     days: int  # After this time, ask the user if it is still true.
 
 
+class _Choice(BaseModel):
+    choose: list[int] = Field(default_factory=list[int])
+    topic: str = ""
+    days: int = 60
+
+
 class Stopped(Exception):
     """The user wants to go on, so the search ended early."""
 
@@ -98,18 +128,27 @@ def asked_to_remember(text: str) -> str | None:
 
 def possible_facts(message: str) -> list[str]:
     """Return the sentences that can say something about the user or their work."""
+    return [s for s in _own_sentences(message) if _is_possible_fact(s)]
+
+
+def _own_sentences(message: str) -> list[str]:
+    """Return the sentences, but none from a message with a secret or with text of others.
+
+    What the user asked to remember is already saved.
+    """
     folded = fold(message)
+    if asked_to_remember(message) is not None:
+        return []
     if _QUOTED.search(message) or _WORK_ON_TEXT.search(folded) or SECRET.search(folded):
         return []
-    return [s for s in split_sentences(message) if _is_possible_fact(s)]
+    return [s for s in split_sentences(message) if len(s) <= LONGEST_SENTENCE]
 
 
 def _is_possible_fact(sentence: str) -> bool:
     folded = fold(sentence)
     is_question = _QUESTION.search(folded) and folded.endswith("?")
     return (
-        len(sentence) <= LONGEST_SENTENCE
-        and _ABOUT_USER.search(folded) is not None
+        _ABOUT_USER.search(folded) is not None
         and not (is_question and not _CLEARLY_ABOUT_USER.search(folded))
         and not _ORDER.search(folded)
     )
@@ -187,6 +226,38 @@ class Noticer:
                 break
             kept.insert(0, short)
         return kept
+
+
+class WholeChatNoticer(Noticer):
+    """For larger models: they judge the whole chat at once. Code still copies the sentences."""
+
+    def notice(self, messages: Sequence[str], seen: int = 0) -> Noticed | None:
+        sentences = list(dict.fromkeys(s for m in messages[seen:] for s in _own_sentences(m)))
+        if len(messages) < SMALLEST_CHAT or not sentences:
+            return None
+        said = "\n".join(f"- {text}" for text in self._fit(messages))
+        listed = "\n".join(f"{number}. {text}" for number, text in enumerate(sentences, 1))
+        choice = _read_choice(
+            self._ask(WHOLE_CHAT, f"Messages of the user:\n{said}\n\nSentences:\n{listed}")
+        )
+        numbers = sorted({n for n in choice.choose if 0 < n <= len(sentences)})
+        if not numbers:
+            return None
+        return Noticed(
+            topic=_name(choice.topic),
+            sentences=tuple(sentences[n - 1] for n in numbers[:MOST_SENTENCES]),
+            days=min(max(choice.days, min(DAYS.values())), max(DAYS.values())),
+        )
+
+
+def _read_choice(answer: str) -> _Choice:
+    """Read the JSON in an answer. An answer that cannot be read chooses nothing."""
+    try:
+        return _Choice.model_validate(
+            json.loads(answer[answer.index("{") : answer.rindex("}") + 1])
+        )
+    except ValueError:
+        return _Choice()
 
 
 def _name(answer: str) -> str:

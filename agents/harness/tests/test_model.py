@@ -191,3 +191,20 @@ def test_thinking_can_be_turned_off() -> None:
 
     assert "reasoning_effort" not in bodies[0]
     assert bodies[1]["reasoning_effort"] == "none"
+
+
+def test_the_key_is_sent_but_not_part_of_the_saved_description() -> None:
+    sent: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get("Authorization"))
+        return reply({"content": "Hi", "reasoning_content": "Hm"})
+
+    transport = httpx.MockTransport(handler)
+    model = ChatCompletionsModel(INFO, transport, key="secret")
+    response = model.complete([UserMessage(content="u")], (), max_tokens=5)
+    ChatCompletionsModel(INFO, transport).complete([UserMessage(content="u")], (), max_tokens=5)
+
+    assert sent == ["Bearer secret", None]
+    assert "secret" not in model.info.model_dump_json()
+    assert response.message.reasoning == "Hm"

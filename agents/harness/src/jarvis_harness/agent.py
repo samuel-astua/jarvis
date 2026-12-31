@@ -16,7 +16,7 @@ from jarvis_harness.compaction import DEFAULT_SHARES, Budget, Compactor, Shares
 from jarvis_harness.context import Context, Reduction, Summary
 from jarvis_harness.events import EVENT_VERSION, Event, EventStore, EventType, StoreError
 from jarvis_harness.history import History, RunState, restore
-from jarvis_harness.memory import Recalled
+from jarvis_harness.memory import MEMORY_SEARCH, MORE, Recalled, make_search
 from jarvis_harness.messages import (
     Message,
     Record,
@@ -125,6 +125,8 @@ class Recall(Protocol):
 
     def recall(self, query: str, most_bytes: int) -> Recalled: ...
 
+    def search(self, query: str) -> str: ...
+
 
 class Agent:
     """Answers requests with a model and a set of tools.
@@ -144,11 +146,14 @@ class Agent:
         owner: Owner | None = None,
         shares: Shares = DEFAULT_SHARES,
         memory: Recall | None = None,
+        can_search_memory: bool = False,
     ) -> None:
+        """`can_search_memory` gives the model a tool, for when not all memories were sent."""
         self._model = model
         self._store = store
         self._system_prompt = system_prompt
-        self._toolbox = Toolbox(tools, tool_timeout_seconds, owner)
+        own = [make_search(memory.search)] if memory and can_search_memory else []
+        self._toolbox = Toolbox(tools, tool_timeout_seconds, owner, own)
         self._limits = limits
         self._shares = shares
         self._memory = memory
@@ -289,9 +294,10 @@ class _Run:
                         return self._finish(
                             last.content, StopReason.CUT_OFF, self._cut_off_notice()
                         )
-                    return self._finish(
-                        last.content, StopReason.ANSWERED, self._state.tools_problem
-                    )
+                    notice = self._state.tools_problem
+                    if not last.content.strip():
+                        notice = f"{notice} The model gave an empty answer. Ask again.".strip()
+                    return self._finish(last.content, StopReason.ANSWERED, notice)
                 if limit := self._reached_limit():
                     reason, text = limit
                     return self._finish(text, reason)
@@ -312,10 +318,11 @@ class _Run:
             self._toolbox.refresh()
         except ToolsUnavailableError as error:
             problem = f"No tools can be used right now. {error}"
-        tools = self._toolbox.tools
         limits = self._model_limits = self._model_limits or self._model.limits()
         budget = Budget(limits, self._shares)
         memories = self._recalled = self._recalled or self._recall(budget)
+        # A search is only useful if something was left out.
+        tools = [t for t in self._toolbox.tools if t.name != MEMORY_SEARCH or memories.has_more]
         if not self._make_space(limits, budget, tools):
             return False
 
@@ -359,7 +366,10 @@ class _Run:
             said = [m.content for m in self._context.messages[: request + 1] if m.role == "user"]
             query = "\n".join(said[-2:])  # "And there?" only makes sense with the one before.
             recalled = self._memory.recall(query, self._context.meter.bytes(budget.memories))
-        self._context.set_memories(request, recalled.text)
+        text = recalled.text
+        if recalled.has_more and any(t.name == MEMORY_SEARCH for t in self._toolbox.tools):
+            text = f"{text}\n{MORE}" if text else MORE
+        self._context.set_memories(request, text)
         return recalled
 
     def _make_space(self, limits: ModelLimits, budget: Budget, tools: Sequence[Tool]) -> bool:

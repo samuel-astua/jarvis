@@ -277,15 +277,18 @@ class Toolbox:
         tools: Sequence[Tool] | ToolSource = (),
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         owner: Owner | None = None,
+        own: Sequence[Tool] = (),
     ) -> None:
+        """`own` tools belong to the agent itself. They are always there."""
         _check_timeout(timeout_seconds)
+        self._own = {tool.name: tool for tool in own}
         self._timeout_seconds = timeout_seconds
         self._owner = owner
         self._source = None if isinstance(tools, Sequence) else tools
-        self._tools: dict[str, Tool] = {}
+        self._tools: dict[str, Tool] = dict(self._own)
         if isinstance(tools, Sequence):
-            self._tools = {tool.name: tool for tool in tools}
-            if len(self._tools) != len(tools):
+            self._tools = {tool.name: tool for tool in (*tools, *own)}
+            if len(self._tools) != len(tools) + len(own):
                 raise ValueError("Two tools have the same name.")
 
     @property
@@ -293,10 +296,10 @@ class Toolbox:
         return tuple(self._tools.values())
 
     def refresh(self) -> None:
-        """Get the tools of this moment. If that fails, there are none until it works again."""
+        """Get the tools of this moment. If that fails, only our own ones are left until then."""
         if self._source:
-            self._tools = {}
-            self._tools = {tool.name: tool for tool in self._source.tools()}
+            self._tools = dict(self._own)
+            self._tools = {tool.name: tool for tool in self._source.tools()} | self._own
 
     def run(
         self, calls: Sequence[ToolCall], request_id: Callable[[ToolCall], str], chat_id: str = ""

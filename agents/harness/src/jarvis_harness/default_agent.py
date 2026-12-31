@@ -3,11 +3,13 @@
 The command line and the evals both use this, so the evals test the real agent.
 """
 
+from collections.abc import Sequence
+
 from jarvis_harness.agent import NO_LIMITS, Agent, Recall, RunLimits
 from jarvis_harness.compaction import DEFAULT_SHARES, Shares
 from jarvis_harness.events import EventStore
 from jarvis_harness.model import Model
-from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS, Owner, ToolSource
+from jarvis_harness.tools import DEFAULT_TIMEOUT_SECONDS, Owner, Tool, ToolSource
 
 SYSTEM_PROMPT = (
     "You are a helpful agent. Use a tool only when it is needed. "
@@ -20,12 +22,13 @@ def create_agent(
     model: Model,
     store: EventStore,
     *,
-    tools: ToolSource,
+    tools: Sequence[Tool] | ToolSource,
     owner: Owner | None = None,
     tool_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     limits: RunLimits = NO_LIMITS,
     shares: Shares = DEFAULT_SHARES,
     memory: Recall | None = None,
+    can_search_memory: bool = False,
 ) -> Agent:
     return Agent(
         model,
@@ -37,4 +40,5 @@ def create_agent(
         owner=owner,
         shares=shares,
         memory=memory,
+        can_search_memory=can_search_memory,
     )
