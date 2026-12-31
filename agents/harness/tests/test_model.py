@@ -133,6 +133,27 @@ def test_failures_become_a_model_error(
         make_model(handler).complete([UserMessage(content="u")], [], max_tokens=99)
 
 
+@pytest.mark.parametrize(
+    ("statuses", "waited"),
+    [([502], [1]), ([429, 503], [1, 4]), ([502, 502, 502], [1, 4]), ([500], []), ([504], [])],
+)
+def test_a_short_failure_of_the_server_is_tried_again(
+    statuses: list[int], waited: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits: list[float] = []
+    monkeypatch.setattr("jarvis_harness.model.time.sleep", waits.append)
+    replies = [httpx.Response(status, text="failed") for status in statuses]
+    model = make_model(lambda _: replies.pop(0) if replies else reply({"content": "Hi"}))
+
+    if len(statuses) == len(waited):
+        assert model.complete([UserMessage(content="u")], [], max_tokens=99).message.content == "Hi"
+    else:
+        with pytest.raises(ModelError, match=f"returned {statuses[-1]}: failed"):
+            model.complete([UserMessage(content="u")], [], max_tokens=99)
+
+    assert waits == waited
+
+
 def ollama(context_length: int = 16_384) -> Callable[[httpx.Request], httpx.Response]:
     answers: dict[str, dict[str, object]] = {
         "/api/generate": {"done": True},
@@ -191,3 +212,20 @@ def test_thinking_can_be_turned_off() -> None:
 
     assert "reasoning_effort" not in bodies[0]
     assert bodies[1]["reasoning_effort"] == "none"
+
+
+def test_the_key_is_sent_but_not_part_of_the_saved_description() -> None:
+    sent: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get("Authorization"))
+        return reply({"content": "Hi", "reasoning_content": "Hm"})
+
+    transport = httpx.MockTransport(handler)
+    model = ChatCompletionsModel(INFO, transport, key="secret")
+    response = model.complete([UserMessage(content="u")], (), max_tokens=5)
+    ChatCompletionsModel(INFO, transport).complete([UserMessage(content="u")], (), max_tokens=5)
+
+    assert sent == ["Bearer secret", None]
+    assert "secret" not in model.info.model_dump_json()
+    assert response.message.reasoning == "Hm"

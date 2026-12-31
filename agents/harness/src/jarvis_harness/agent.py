@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager, suppress
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import FrameType
+from typing import Protocol
 from uuid import uuid7
 
 from pydantic import Field, JsonValue
@@ -15,6 +16,7 @@ from jarvis_harness.compaction import DEFAULT_SHARES, Budget, Compactor, Shares
 from jarvis_harness.context import Context, Reduction, Summary
 from jarvis_harness.events import EVENT_VERSION, Event, EventStore, EventType, StoreError
 from jarvis_harness.history import History, RunState, restore
+from jarvis_harness.memory import MEMORY_SEARCH, MORE, Recalled
 from jarvis_harness.messages import (
     Message,
     Record,
@@ -118,6 +120,12 @@ def _refuse_to_guess(call: ToolCall, request_id: str) -> AfterCrash:
     raise UnknownOutcomeError(call, request_id)
 
 
+class Recall(Protocol):
+    """Anything that knows the user from other chats, such as a MemoryBook."""
+
+    def recall(self, query: str, most_bytes: int) -> Recalled: ...
+
+
 class Agent:
     """Answers requests with a model and a set of tools.
 
@@ -135,13 +143,19 @@ class Agent:
         limits: RunLimits = NO_LIMITS,
         owner: Owner | None = None,
         shares: Shares = DEFAULT_SHARES,
+        memory: Recall | None = None,
+        memory_tools: Sequence[Tool] = (),
     ) -> None:
+        """`memory_tools` are part of the agent, and are there even if no other tool is."""
+        if any(tool.kind != "memory" for tool in memory_tools):
+            raise ValueError("Only a tool of the memory can skip the tool gateway.")
         self._model = model
         self._store = store
         self._system_prompt = system_prompt
-        self._toolbox = Toolbox(tools, tool_timeout_seconds, owner)
+        self._toolbox = Toolbox(tools, tool_timeout_seconds, owner, memory_tools)
         self._limits = limits
         self._shares = shares
+        self._memory = memory
 
     def new_context(self) -> Context:
         return Context(self._system_prompt)
@@ -206,7 +220,15 @@ class Agent:
         )
 
     def _start(self, history: History) -> _Run:
-        return _Run(self._model, self._toolbox, self._store, self._limits, self._shares, history)
+        return _Run(
+            self._model,
+            self._toolbox,
+            self._store,
+            self._limits,
+            self._shares,
+            self._memory,
+            history,
+        )
 
 
 class _Run:
@@ -219,6 +241,7 @@ class _Run:
         store: EventStore,
         limits: RunLimits,
         shares: Shares,
+        memory: Recall | None,
         history: History,
     ) -> None:
         self._model = model
@@ -226,6 +249,8 @@ class _Run:
         self._store = store
         self._limits = limits
         self._shares = shares
+        self._memory = memory
+        self._recalled: Recalled | None = None
         self._model_limits: ModelLimits | None = None
         self._history = history
         self._context = history.context
@@ -268,9 +293,10 @@ class _Run:
                         return self._finish(
                             last.content, StopReason.CUT_OFF, self._cut_off_notice()
                         )
-                    return self._finish(
-                        last.content, StopReason.ANSWERED, self._state.tools_problem
-                    )
+                    notice = self._state.tools_problem
+                    if not last.content.strip():
+                        notice = f"{notice} The model gave an empty answer. Ask again.".strip()
+                    return self._finish(last.content, StopReason.ANSWERED, notice)
                 if limit := self._reached_limit():
                     reason, text = limit
                     return self._finish(text, reason)
@@ -291,16 +317,21 @@ class _Run:
             self._toolbox.refresh()
         except ToolsUnavailableError as error:
             problem = f"No tools can be used right now. {error}"
-        tools = self._toolbox.tools
         limits = self._model_limits = self._model_limits or self._model.limits()
         budget = Budget(limits, self._shares)
+        memories = self._recalled = self._recalled or self._recall(budget)
+        # A search is only useful if something was left out.
+        tools = [t for t in self._toolbox.tools if not _is_search(t) or memories.has_more]
         if not self._make_space(limits, budget, tools):
             return False
 
         messages = self._context.sent
         if problem:
+            names = ", ".join(tool.name for tool in tools)
+            others = f" Only {names} can still be used." if names else ""
             messages = _with_instructions(
-                messages, f"{problem} If the request needs a tool, tell the user this."
+                messages,
+                f"{problem}{others} If the request needs another tool, tell the user this.",
             )
         # The messages are not saved again: they follow from the events before this one.
         size, tools_size = request_size(messages, tools), request_size((), tools)
@@ -316,6 +347,9 @@ class _Run:
             data["tools"] = described
         if problem:
             data["tools_problem"] = problem
+        if memories.ids:
+            # Only the numbers: a memory that the user deletes must not stay in the events.
+            data["memories"] = list(memories.ids)
         self._record(EventType.MODEL_REQUESTED, data)
         response = self._model.complete(messages, tools, max_tokens=budget.reply)
         if self._context.meter.lost_tokens(size, tools_size, response.usage.input_tokens):
@@ -325,6 +359,20 @@ class _Run:
             )
         self._record(EventType.MODEL_RESPONDED, response.model_dump(mode="json"))
         return True
+
+    def _recall(self, budget: Budget) -> Recalled:
+        """Find what is known about the user, once for each run."""
+        request = self._state.first_message
+        recalled = Recalled()
+        if self._memory:
+            said = [m.content for m in self._context.messages[: request + 1] if m.role == "user"]
+            query = "\n".join(said[-2:])  # "And there?" only makes sense with the one before.
+            recalled = self._memory.recall(query, self._context.meter.bytes(budget.memories))
+        text = recalled.text
+        if recalled.has_more and any(_is_search(t) for t in self._toolbox.tools):
+            text = f"{text}\n{MORE}" if text else MORE
+        self._context.set_memories(request, text)
+        return recalled
 
     def _make_space(self, limits: ModelLimits, budget: Budget, tools: Sequence[Tool]) -> bool:
         """Make the context smaller if it is nearly full. Return whether it fits."""
@@ -355,7 +403,10 @@ class _Run:
             self._record(
                 EventType.TOOL_STARTED, call.model_dump(mode="json") | {"request_id": request_id}
             )
-        with closing(self._toolbox.run(calls, self._history.request_id, self._context.id)) as news:
+        results = self._toolbox.run(
+            calls, self._history.request_id, self._context.id, self._context.messages
+        )
+        with closing(results) as news:
             for item in news:
                 type_ = (
                     EventType.TOOL_FINISHED
@@ -398,7 +449,8 @@ class _Run:
     def _finish(self, text: str, reason: StopReason, notice: str = "") -> AgentResponse:
         state = self._state
         if reason is not StopReason.TOO_LONG:
-            notice = " ".join(part for part in (notice, _space_notice(state)) if part)
+            recalled = self._recalled.notice if self._recalled else ""
+            notice = " ".join(part for part in (notice, _space_notice(state), recalled) if part)
         data: dict[str, JsonValue] = {
             "text": text,
             "stop_reason": reason.value,
@@ -441,6 +493,10 @@ class _Run:
         with _ctrl_c_waits():
             self._store.write(event)
             self._history.apply(event)
+
+
+def _is_search(tool: Tool) -> bool:
+    return tool.kind == "memory" and tool.name == MEMORY_SEARCH
 
 
 def _space_notice(state: RunState) -> str:

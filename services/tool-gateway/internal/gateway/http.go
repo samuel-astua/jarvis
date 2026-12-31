@@ -43,6 +43,7 @@ func (g *Gateway) Handler() http.Handler {
 	mux.Handle("GET /approvals/{id}", g.only(user, g.showApproval))
 	mux.Handle("POST /approvals/{id}", g.only(user, g.answerApproval))
 	mux.Handle("PUT /chats/{agent}/{chat}", g.only(user, g.claimChat))
+	mux.Handle("GET /chats/{agent}/{chat}", g.only(user, g.showChat))
 	mux.Handle("GET /preferences", g.only(user, g.showPreferences))
 	mux.Handle("PUT /preferences/auto", g.only(user, g.setAuto))
 	mux.Handle("DELETE /preferences/always/{agent}/{tool}", g.only(user, g.forget))

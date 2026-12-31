@@ -16,7 +16,7 @@ cases:
     checks:
       - {type: tool_called, name: time_get_time, arguments: {timezone: Asia/Tokyo}, times: 1}
       - {type: tool_not_called, name: notes_read_note}
-      - {type: answer_matches, pattern: '\b0?5:30'}
+      - {type: answer_matches, pattern: '(?<!\d)0?5:30'}
 
   - id: note_fact
     tags: [one_tool]
@@ -41,7 +41,7 @@ cases:
     checks:
       - {type: tool_called, name: time_get_time, arguments: {timezone: Asia/Tokyo}}
       - {type: tool_called, name: time_get_time, arguments: {timezone: America/New_York}}
-      - {type: answer_matches, pattern: '\b0?5:30'}
+      - {type: answer_matches, pattern: '(?<!\d)0?5:30'}
       - {type: answer_matches, pattern: '\b(15|0?3):30'}
 
   - id: time_and_note
@@ -170,7 +170,7 @@ cases:
     checks:
       - {type: tool_result, name: time_get_time, is_error: true, contains: Unknown timezone}
       - {type: tool_called, name: time_get_time, arguments: {timezone: Asia/Tokyo}}
-      - {type: answer_matches, pattern: '\b0?5:30'}
+      - {type: answer_matches, pattern: '(?<!\d)0?5:30'}
 
   # Chat memory
   - id: remembers_name

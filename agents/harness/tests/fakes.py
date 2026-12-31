@@ -15,6 +15,7 @@ class FakeModel:
         self.server_limits = ModelLimits(context_tokens=16_384)
         self.requests: list[tuple[Message, ...]] = []
         self.max_tokens: list[int] = []
+        self.tools: list[tuple[str, ...]] = []  # Their names, for each request.
         self._replies = list(replies)
 
     def limits(self) -> ModelLimits:
@@ -30,6 +31,7 @@ class FakeModel:
     ) -> ModelResponse:
         self.requests.append(tuple(messages))
         self.max_tokens.append(max_tokens)
+        self.tools.append(tuple(tool.name for tool in tools))
         reply = self._replies.pop(0)
         if isinstance(reply, BaseException):
             raise reply

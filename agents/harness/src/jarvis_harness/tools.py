@@ -16,7 +16,7 @@ from typing import Annotated, Any, Protocol, get_args, get_origin, get_type_hint
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, create_model
 from pydantic.json_schema import GenerateJsonSchema
 
-from jarvis_harness.messages import Record, ToolCall, ToolMessage
+from jarvis_harness.messages import Message, Record, ToolCall, ToolKind, ToolMessage
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 
@@ -52,13 +52,16 @@ class ToolRequest:
     """What a tool knows about the call it works on.
 
     `id` stays the same when a call is repeated after a crash. When `cancelled` is set, nobody waits
-    for the result anymore, so the tool must not start anything new.
+    for the result anymore, so the tool must not start anything new. `messages` is the whole chat.
+
+    A function can have an argument of this type. The model does not see it.
     """
 
     id: str
     chat_id: str = ""
     needs_approval: Callable[[str], None] = lambda _: None
     cancelled: threading.Event = field(default_factory=threading.Event)
+    messages: Sequence[Message] = ()
 
 
 class Tool(Protocol):
@@ -76,6 +79,9 @@ class Tool(Protocol):
     def safe_to_repeat(self) -> bool:
         """Whether a call that was running during a crash can run again without asking."""
         ...
+
+    @property
+    def kind(self) -> ToolKind: ...
 
     def describe(self) -> dict[str, JsonValue]:
         """Return what the model is told about this tool."""
@@ -129,6 +135,8 @@ class FunctionTool:
     timeout_seconds: float | None = None
     safe_to_repeat: bool = False
     request_id_argument: str | None = None
+    request_argument: str | None = None
+    kind: ToolKind = "outside"
 
     def __post_init__(self) -> None:
         if self.timeout_seconds is not None:
@@ -151,6 +159,8 @@ class FunctionTool:
         values = {name: getattr(checked, name) for name in type(checked).model_fields}
         if self.request_id_argument:
             values[self.request_id_argument] = RequestId(request.id)
+        if self.request_argument:
+            values[self.request_argument] = request
         return self.function(**values)
 
     def withdraw(self, request: ToolRequest) -> None:
@@ -189,6 +199,7 @@ def tool(
     description: str | None = None,
     timeout_seconds: float | None = None,
     safe_to_repeat: bool = False,
+    kind: ToolKind = "outside",
 ) -> FunctionTool: ...
 
 
@@ -199,6 +210,7 @@ def tool(
     description: str | None = None,
     timeout_seconds: float | None = None,
     safe_to_repeat: bool = False,
+    kind: ToolKind = "outside",
 ) -> Callable[[Callable[..., str]], FunctionTool]: ...
 
 
@@ -210,6 +222,7 @@ def tool(
     description: str | None = None,
     timeout_seconds: float | None = None,
     safe_to_repeat: bool = False,
+    kind: ToolKind = "outside",
 ) -> FunctionTool | Callable[[Callable[..., str]], FunctionTool]:
     """Turn a function into a tool. Use it as `@tool` or `@tool(timeout_seconds=5)`.
 
@@ -222,7 +235,7 @@ def tool(
         text = description or inspect.getdoc(function)
         if not text:
             raise TypeError(f"The tool {tool_name} needs a docstring, so that the model knows it.")
-        arguments, request_id_argument = _arguments_model(tool_name, function)
+        arguments, hidden = _arguments_model(tool_name, function)
         return FunctionTool(
             tool_name,
             text,
@@ -230,7 +243,9 @@ def tool(
             function,
             timeout_seconds,
             safe_to_repeat,
-            request_id_argument,
+            hidden.get(RequestId),
+            hidden.get(ToolRequest),
+            kind,
         )
 
     return make if function is None else make(function)
@@ -238,19 +253,19 @@ def tool(
 
 def _arguments_model(
     tool_name: str, function: Callable[..., str]
-) -> tuple[type[BaseModel], str | None]:
-    """Return the arguments the model sends, and the name of the one that takes the request ID."""
+) -> tuple[type[BaseModel], dict[type, str]]:
+    """Return the arguments the model sends, and the names of the ones that it does not see."""
     hints = get_type_hints(function, include_extras=True)
     fields: dict[str, Any] = {}
-    request_id_argument: str | None = None
+    hidden: dict[type, str] = {}
     for name, parameter in inspect.signature(function).parameters.items():
         if parameter.kind not in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY):
             raise TypeError(f"The tool {tool_name} has an argument that cannot be named: {name}.")
         if name not in hints:
             raise TypeError(f"The argument {name} of the tool {tool_name} needs a type.")
         hint = hints[name]
-        if hint is RequestId:
-            request_id_argument = name
+        if hint is RequestId or hint is ToolRequest:
+            hidden[hint] = name
             continue
         texts = [extra for extra in get_args(hint)[1:] if isinstance(extra, str)]
         if get_origin(hint) is Annotated and texts:
@@ -258,7 +273,7 @@ def _arguments_model(
         required = parameter.default is parameter.empty
         fields[name] = (hint, ... if required else parameter.default)
     config = ConfigDict(extra="forbid", protected_namespaces=())
-    return create_model(tool_name, __config__=config, **fields), request_id_argument
+    return create_model(tool_name, __config__=config, **fields), hidden
 
 
 def _check_timeout(seconds: float) -> None:
@@ -277,15 +292,18 @@ class Toolbox:
         tools: Sequence[Tool] | ToolSource = (),
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         owner: Owner | None = None,
+        own: Sequence[Tool] = (),
     ) -> None:
+        """`own` tools belong to the agent itself. They are always there."""
         _check_timeout(timeout_seconds)
+        self._own = {tool.name: tool for tool in own}
         self._timeout_seconds = timeout_seconds
         self._owner = owner
         self._source = None if isinstance(tools, Sequence) else tools
-        self._tools: dict[str, Tool] = {}
+        self._tools: dict[str, Tool] = dict(self._own)
         if isinstance(tools, Sequence):
-            self._tools = {tool.name: tool for tool in tools}
-            if len(self._tools) != len(tools):
+            self._tools = {tool.name: tool for tool in (*tools, *own)}
+            if len(self._tools) != len(tools) + len(own):
                 raise ValueError("Two tools have the same name.")
 
     @property
@@ -293,13 +311,17 @@ class Toolbox:
         return tuple(self._tools.values())
 
     def refresh(self) -> None:
-        """Get the tools of this moment. If that fails, there are none until it works again."""
+        """Get the tools of this moment. If that fails, only our own ones are left until then."""
         if self._source:
-            self._tools = {}
-            self._tools = {tool.name: tool for tool in self._source.tools()}
+            self._tools = dict(self._own)
+            self._tools = {tool.name: tool for tool in self._source.tools()} | self._own
 
     def run(
-        self, calls: Sequence[ToolCall], request_id: Callable[[ToolCall], str], chat_id: str = ""
+        self,
+        calls: Sequence[ToolCall],
+        request_id: Callable[[ToolCall], str],
+        chat_id: str = "",
+        messages: Sequence[Message] = (),
     ) -> Generator[ToolMessage | ApprovalNeeded]:
         """Run the calls at the same time and return each result as soon as it is ready.
 
@@ -320,7 +342,7 @@ class Toolbox:
             def needs_approval(approval: str) -> None:
                 news.put(ApprovalNeeded(tool_call_id=call.id, approval=approval))
 
-            request = ToolRequest(request_id(call), chat_id, needs_approval)
+            request = ToolRequest(request_id(call), chat_id, needs_approval, messages=messages)
             requests[call.id] = request
             threading.Thread(
                 target=lambda: news.put(self._result(call, request)), daemon=True
@@ -357,6 +379,7 @@ class Toolbox:
                         call,
                         f"Timed out: {call.name} gave no result within {self._timeout(call):g} "
                         "seconds. It may still finish in the background.",
+                        tool.kind if (tool := self._tools.get(call.name)) else "none",
                     )
                 if self._owner and approvals:
                     if asked is None:
@@ -389,16 +412,20 @@ class Toolbox:
         tool = self._tools.get(call.name)
         if tool is None:
             names = ", ".join(self._tools) or "none"
-            return _error(call, f"There is no tool named {call.name!r}. Available tools: {names}.")
+            text = f"There is no tool named {call.name!r}. Available tools: {names}."
+            return _error(call, text, "none")
         try:
             return ToolMessage(
-                tool_call_id=call.id, name=call.name, content=tool.run(call, request)
+                tool_call_id=call.id,
+                name=call.name,
+                content=tool.run(call, request),
+                kind=tool.kind,
             )
         except ToolError as error:
-            return _error(call, str(error))
+            return _error(call, str(error), tool.kind)
         except Exception as error:
-            return _error(call, f"{type(error).__name__}: {error}")
+            return _error(call, f"{type(error).__name__}: {error}", tool.kind)
 
 
-def _error(call: ToolCall, text: str) -> ToolMessage:
-    return ToolMessage(tool_call_id=call.id, name=call.name, content=text, is_error=True)
+def _error(call: ToolCall, text: str, kind: ToolKind) -> ToolMessage:
+    return ToolMessage(tool_call_id=call.id, name=call.name, content=text, is_error=True, kind=kind)

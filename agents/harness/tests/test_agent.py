@@ -342,3 +342,10 @@ def test_a_chat_can_continue_after_a_limit() -> None:
 
     assert agent.run("Go", context).stop_reason is StopReason.TOKEN_LIMIT
     assert agent.run("Hi again", context).text == "Back"
+
+
+def test_an_empty_answer_is_explained() -> None:
+    response = make_agent(FakeModel(answer(" "))).run("Hi")
+
+    assert response.stop_reason is StopReason.ANSWERED
+    assert "empty answer" in response.notice

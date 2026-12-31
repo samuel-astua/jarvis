@@ -88,6 +88,27 @@ func (g *Gateway) claimChat(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// Chat is what the gateway knows about a chat, for its own user.
+type Chat struct {
+	Untrusted bool `json:"untrusted"` // It read text that others can write.
+}
+
+func (g *Gateway) showChat(w http.ResponseWriter, r *http.Request) {
+	agent, chat := r.PathValue("agent"), r.PathValue("chat")
+	owner, err := g.state.ChatUser(agent, chat)
+	if err == nil && owner != name(r) {
+		http.Error(w, "you have no such chat", http.StatusNotFound)
+		return
+	}
+	untrusted, err2 := g.state.IsUntrusted(agent, chat)
+	if err := errors.Join(err, err2); err != nil {
+		g.log.Error("cannot read what is known about a chat", "error", err)
+		http.Error(w, "the gateway cannot read the chat", http.StatusInternalServerError)
+		return
+	}
+	reply(w, http.StatusOK, Chat{Untrusted: untrusted})
+}
+
 func (g *Gateway) showPreferences(w http.ResponseWriter, r *http.Request) {
 	saved, err := g.state.Preferences(name(r))
 	if err != nil {

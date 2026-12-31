@@ -17,7 +17,7 @@ from urllib.parse import quote
 import httpx
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
-from jarvis_harness.messages import ToolCall
+from jarvis_harness.messages import ToolCall, ToolKind
 from jarvis_harness.tools import Tool, ToolError, ToolRequest, ToolsUnavailableError
 
 AGENT = "jarvis"
@@ -195,6 +195,7 @@ class _GatewayTool:
     parameters: dict[str, JsonValue]
     timeout_seconds: float | None = None
     safe_to_repeat: bool = True  # The gateway recognizes a repeated call.
+    kind: ToolKind = "outside"  # Whatever the server says about itself.
 
     def describe(self) -> dict[str, JsonValue]:
         return {
@@ -229,6 +230,10 @@ class Preferences(BaseModel):
     auto_until: datetime | None = None
 
 
+class _Chat(BaseModel):
+    untrusted: bool
+
+
 class Approvals:
     """Acts with the key of a user. The model never gets this object or the key."""
 
@@ -250,6 +255,13 @@ class Approvals:
         """Turn auto mode on or off. Without a time, it stays on until the user turns it off."""
         body: JsonValue = {"on": on, "for_seconds": for_seconds}
         return self._send(Preferences, "PUT", "/preferences/auto", body)
+
+    def is_untrusted(self, chat_id: str) -> bool:
+        """Whether a chat may have read text that others can write. If in doubt, yes."""
+        try:
+            return self._send(_Chat, "GET", f"/chats/{AGENT}/{quote(chat_id, safe='')}").untrusted
+        except GatewayError:
+            return True
 
     def _send[T: BaseModel](
         self, kind: type[T], method: str, path: str, body: JsonValue = None

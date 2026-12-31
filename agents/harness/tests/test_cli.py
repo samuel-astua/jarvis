@@ -67,7 +67,7 @@ def test_chat_remembers_earlier_messages(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr("builtins.input", fake_input)
     model = FakeModel(answer("Hi"), answer("Ana"))
 
-    assert main(["--logs", str(tmp_path)], model) == 0
+    assert main(["--small-model", "--logs", str(tmp_path)], model) == 0
     assert len(model.requests) == 2
     assert [m.role for m in model.requests[1]] == ["system", "user", "assistant", "user"]
 
@@ -90,7 +90,7 @@ def test_a_limit_must_be_positive(option: str, capsys: pytest.CaptureFixture[str
 def test_a_saved_chat_can_be_listed_and_continued(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    logs = ["--logs", str(tmp_path)]
+    logs = ["--small-model", "--logs", str(tmp_path)]
     main(["I am Ana", *logs], FakeModel(answer("Hi")))
     capsys.readouterr()
 
@@ -121,7 +121,7 @@ def test_chats_go_to_postgres_when_its_address_is_set(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv(DATABASE_VARIABLE, postgres_url)
-    logs = ["--logs", str(tmp_path)]
+    logs = ["--small-model", "--logs", str(tmp_path)]
 
     assert main(["I am Ana", *logs], FakeModel(answer("Hi"))) == 0
     model = FakeModel(answer("Ana"))

@@ -21,7 +21,7 @@ from jarvis_harness.context import (
     Context,
     Reduction,
 )
-from jarvis_harness.events import Event, EventType, MemoryStore
+from jarvis_harness.events import EVENT_VERSION, Event, EventType, MemoryStore
 from jarvis_harness.gateway import Approvals
 from jarvis_harness.messages import Message, ToolCall, Usage
 from jarvis_harness.model import ModelError, ModelInfo, ModelLimits, ModelResponse, request_size
@@ -510,5 +510,5 @@ def test_chats_of_the_version_before_can_be_continued() -> None:
         "Hi Ana",
         "Who am I?",
     ]
-    assert {event.version for event in store.events} == {2, 3}
+    assert {event.version for event in store.events} == {2, EVENT_VERSION}
     assert agent.load(chat_id).messages == context.messages

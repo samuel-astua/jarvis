@@ -280,3 +280,23 @@ func TestProblemsWithFilesMeanAsking(t *testing.T) {
 	}
 	f.auto(owner, false) // Turning it off always works.
 }
+
+func TestAUserCanAskIfTheirChatIsUntrusted(t *testing.T) {
+	f := start(t)
+	owner, guest := f.key("owner"), f.key("guest")
+	f.claim(owner, "jarvis", "good")
+	f.claim(owner, "jarvis", "bad")
+	if err := f.state.MarkUntrusted("jarvis", "bad"); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := f.want(200, owner, "GET", "/chats/jarvis/good", nil); !strings.Contains(got, `"untrusted":false`) {
+		t.Errorf("good chat: got %s", got)
+	}
+	if got := f.want(200, owner, "GET", "/chats/jarvis/bad", nil); !strings.Contains(got, `"untrusted":true`) {
+		t.Errorf("bad chat: got %s", got)
+	}
+	f.want(404, guest, "GET", "/chats/jarvis/bad", nil)
+	f.want(404, owner, "GET", "/chats/jarvis/unknown", nil)
+	f.want(403, f.key("jarvis"), "GET", "/chats/jarvis/good", nil)
+}

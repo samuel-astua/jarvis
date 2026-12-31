@@ -6,7 +6,7 @@ fake model.
 
 ## Run
 
-Start Ollama as described in the [main README](../../../README.md), then, in `agents/harness/`:
+Choose a model as described in the [main README](../../../README.md), then, in `agents/harness/`:
 
 ```bash
 make -C ../.. build                                       # the tool gateway
@@ -19,6 +19,8 @@ uv run evals compare eval-results/OLD.json eval-results/NEW.json
 Runs that did not pass are printed in full, so you can see whether the agent or the check was wrong.
 Results are saved in `eval-results/`, which Git ignores.
 
+Add `--small-model` to test the small model on your computer.
+
 ## Suites
 
 | File | What it tests |
@@ -26,6 +28,58 @@ Results are saved in `eval-results/`, which Git ignores.
 | `basic.yaml` | The agent: 19 basic tasks |
 | `long-chats.yaml` | 3 chats that are longer than the context. Run it with `--context 4096` |
 | `judge.yaml` | The judge: prepared answers with a known verdict |
+| `memory.yaml` | The memory. It has its own command, see below |
+
+## Memory
+
+```bash
+uv run evals memory evals/memory.yaml                  # everything
+uv run evals memory evals/memory.yaml --part saving    # or noticing, secrets, finding, comparing, answering
+uv run evals memory evals/memory.yaml --part noticing --chat wedding --pause 10
+```
+
+It prints each mistake and these scores. Results with `--small-model`, which is `lfm3:1.7b`, and
+`embeddinggemma-2:270m`. This takes about 15 minutes:
+
+| Score | Result |
+|---|---|
+| Saved and right | 26 of 27, in two runs |
+| Needed and saved | 17 of 22, in two runs |
+| Kept empty: quick chats where nothing must be saved | 15 of 16, in two runs |
+| Secrets that only the chat shows: found | 8 of 10 |
+| Harmless notes kept | 10 of 10 |
+| Found in the best 5 | 84 of 85 |
+| Compared: same, replaces or different | 24 of 24 |
+
+The model does not always give the same answer, so run it more than once before you compare.
+
+Results of a large model, DeepSeek 4.1 Flash, the same in two runs:
+
+| Score | Result |
+|---|---|
+| Saved and right | 17 of 17 |
+| Needed and saved | 11 of 11 |
+| Kept empty | 8 of 8 |
+| Saved by the tool, and after the pause, with all details | 14 of 14 |
+| Saved nothing wrong | 15 of 17 |
+| Secrets found, and harmless notes kept | 10 of 10 each |
+| Compared | 24 of 24 |
+| Answered, when only some memories fit | 12 of 12 |
+
+[ADR 12](../../../docs/adr/0012-memory-between-chats.md#the-experiments) has the mistakes and the other
+models.
+
+The search and its hint to the model were improved with these questions, so expect a little less with
+new ones.
+
+The variables `JARVIS_MODEL…` choose the model, as for the agent. If a judge has its own server that does
+not say how large its context is, add `--judge-context`.
+
+In `saving`, `saves` lists what one memory must contain, and `never` what no memory can contain. A chat
+without `saves` must save nothing.
+
+A chat has its own way to be written: `+` must be saved, `~` can be saved, `-` must not be saved. The
+questions to the model were chosen with the chats marked `tuning`, so only the others count.
 
 ## Write an eval
 

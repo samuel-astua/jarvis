@@ -1,6 +1,7 @@
 """Connections to language models."""
 
 import json
+import time
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -9,6 +10,11 @@ from pydantic import BaseModel, Field, ValidationError
 
 from jarvis_harness.messages import AssistantMessage, Message, Record, ToolCall, ToolMessage, Usage
 from jarvis_harness.tools import Tool
+
+# The server is busy or restarts, which is often over in a moment. A request to a model changes
+# nothing, so it is safe to repeat. A timeout is not here, because the user already waited long.
+_TEMPORARY = (429, 502, 503)
+_WAITS = (1, 4)  # Seconds before the second and the third try.
 
 
 class ModelError(Exception):
@@ -68,14 +74,17 @@ class Model(Protocol):
 class ChatCompletionsModel:
     """A model behind an OpenAI-style API, such as Ollama."""
 
-    def __init__(self, info: ModelInfo, transport: httpx.BaseTransport | None = None) -> None:
-        self.info = info
+    def __init__(
+        self, info: ModelInfo, transport: httpx.BaseTransport | None = None, *, key: str = ""
+    ) -> None:
+        self.info = info  # Without the key, because this is saved with every chat.
         # trust_env=False keeps proxy settings from sending local traffic elsewhere.
         self._client = httpx.Client(
             base_url=info.base_url,
             timeout=info.timeout_seconds,
             transport=transport,
             trust_env=False,
+            headers={"Authorization": f"Bearer {key}"} if key else {},
         )
 
     def limits(self) -> ModelLimits:
@@ -132,7 +141,7 @@ class ChatCompletionsModel:
         if tools:
             body["tools"] = [_tool_to_api(tool) for tool in tools]
         try:
-            reply = self._client.post("chat/completions", json=body)
+            reply = self._ask(body)
             reply.raise_for_status()
             return _response_from_api(_ApiReply.model_validate_json(reply.content))
         except httpx.HTTPStatusError as error:
@@ -148,6 +157,15 @@ class ChatCompletionsModel:
             ) from error
         except ValidationError as error:
             raise ModelError(f"The model server sent an unexpected reply: {error}") from error
+
+    def _ask(self, body: dict[str, object]) -> httpx.Response:
+        """Send a request, and try again if the server only fails for a moment."""
+        for seconds in _WAITS:
+            reply = self._client.post("chat/completions", json=body)
+            if reply.status_code not in _TEMPORARY:
+                return reply
+            time.sleep(seconds)
+        return self._client.post("chat/completions", json=body)
 
 
 def request_size(messages: Sequence[Message], tools: Sequence[Tool] = ()) -> int:
@@ -208,6 +226,7 @@ class _ApiToolCall(BaseModel):
 class _ApiMessage(BaseModel):
     content: str | None = None
     reasoning: str | None = None
+    reasoning_content: str | None = None  # The name that other servers use.
     tool_calls: list[_ApiToolCall] | None = None
 
 
@@ -236,7 +255,7 @@ def _response_from_api(reply: _ApiReply) -> ModelResponse:
     return ModelResponse(
         message=AssistantMessage(
             content=choice.message.content or "",
-            reasoning=choice.message.reasoning or "",
+            reasoning=choice.message.reasoning or choice.message.reasoning_content or "",
             tool_calls=tuple(
                 ToolCall(id=id_, name=call.function.name, arguments=call.function.arguments)
                 for id_, call in zip(ids, calls, strict=True)

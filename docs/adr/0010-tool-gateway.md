@@ -9,7 +9,7 @@ ADR 4 puts a permission gate between the agent and its tools. If the agent asks 
 
 ## Decision
 
-The gate is a small MCP gateway, `tool-gateway`, and the only way to reach tools. Agents connect to it, and it connects to the MCP servers that hold the tools.
+The gate is a small MCP gateway, `tool-gateway`, and the only way to reach tools that work outside the agent. Agents connect to it, and it connects to the MCP servers that hold the tools.
 
 - **Tools are found automatically, but not trusted automatically.** A new tool is blocked until the owner accepts it. If its definition changes, it is blocked again.
 - **Each agent has its own key and its own rules:** allow, ask or block. A tool without a rule is blocked.
@@ -26,6 +26,8 @@ Two kinds of tool servers exist, and all of them are listed in a catalog in this
 |---|---|---|
 | Basic: time and notes | Next to the gateway | The gateway starts it and talks over stdio |
 | All others | In their own repository | It runs on its own, and the gateway connects over HTTPS |
+
+One exception: the tools for the memory are a part of the agent, because they only work with what the user said (see [ADR 12](0012-memory-between-chats.md)). They have the label `memory`, which only our own code can set.
 
 We write it ourselves in Go, and use the official Go library only for the MCP protocol.
 
